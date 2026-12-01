@@ -18,7 +18,11 @@ TASK_STATE_FIELDS = (
     "door_angle", "door_velocity", "handle_angle", "handle_velocity",
     "left_finger_contacts", "right_finger_contacts", "latch_frame_contacts",
     "latch_normal_force", "handle_turned", "door_released", "door_moving", "success",
+    "bolt_retraction_m",
 )
+
+
+HANDLE_PRESSED_RAD = 0.53
 
 
 class LeverDoorObject(DoorObject):
@@ -36,7 +40,7 @@ class LeverDoorObject(DoorObject):
 
 
 class DoorHandleEnv(Door):
-    """Seven-dimensional OSC action; both door joints remain passive.
+    """Seven-dimensional OSC action on a passive spindle and sliding latch.
 
     Contact-end is an observed event, not an oracle for unlocking. The
     door_released flag means the door has passed the latch's closed-door stop.
@@ -72,7 +76,9 @@ class DoorHandleEnv(Door):
     def _load_model(self):
         ManipulationEnv._load_model(self)
         robot = self.robots[0].robot_model
-        robot.set_base_xpos(robot.base_xpos_offset["table"](self.table_full_size[0]))
+        table_base = robot.base_xpos_offset["table"](self.table_full_size[0])
+        # Leave elbow clearance while following the lowered lever around the hinge.
+        robot.set_base_xpos(np.asarray(table_base) + [-0.14, -0.15, 0.0])
         arena = TableArena(table_full_size=self.table_full_size, table_offset=self.table_offset)
         arena.set_origin([0, 0, 0])
         # Keep the complete robot, door, and handle in the dataset camera.
@@ -97,16 +103,20 @@ class DoorHandleEnv(Door):
         )
         self.model = ManipulationTask(arena, [robot], self.door)
 
+        # robosuite merges object bodies and assets, but omits object tendons.
+        self.model.tendon.extend(self.door.tendon)
+
     def _setup_references(self):
         super()._setup_references()
         model = self.sim.model
         self.hinge_dof = model.get_joint_qvel_addr(self.door.joints[0])
         self.handle_dof = model.get_joint_qvel_addr(self.door.joints[1])
+        self.bolt_qpos_addr = model.get_joint_qpos_addr(self.door.naming_prefix + "bolt_slide")
         ids = lambda names: {model.geom_name2id(name) for name in names}
         prefix = self.door.naming_prefix
         self._handle_geoms = ids([prefix + "handle", prefix + "handle_base"])
-        self._latch_geoms = ids([prefix + "latch", prefix + "latch_tip"])
-        self._frame_geoms = ids([prefix + "l_frame", prefix + "r_frame", prefix + "top_frame"])
+        self._latch_geoms = ids([prefix + "latch_tip"])
+        self._frame_geoms = ids([prefix + "l_frame", prefix + "r_frame", prefix + "strike", prefix + "jamb_upper", prefix + "jamb_lower", prefix + "top_frame"])
         gripper = self.robots[0].gripper["right"]
         self._left_geoms = ids(gripper.important_geoms["left_finger"])
         self._right_geoms = ids(gripper.important_geoms["right_finger"])
@@ -194,10 +204,11 @@ class DoorHandleEnv(Door):
             "door_velocity": float(data.qvel[self.hinge_dof]),
             "handle_angle": float(data.qpos[self.handle_qpos_addr]),
             "handle_velocity": float(data.qvel[self.handle_dof]),
+            "bolt_retraction_m": float(data.qpos[self.bolt_qpos_addr]),
             **self._contact_state(),
         }
         state.update(
-            handle_turned=abs(state["handle_angle"]) >= 1.25,
+            handle_turned=state["handle_angle"] >= HANDLE_PRESSED_RAD,
             door_released=state["door_angle"] > 0.05,
             door_moving=state["door_angle"] > 0.04 and abs(state["door_velocity"]) > 0.02,
             success=self._succeeded,

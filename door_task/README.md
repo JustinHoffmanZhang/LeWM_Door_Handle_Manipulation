@@ -1,22 +1,22 @@
 # 门把手操作环境
 
 使用 MuJoCo 3.3.0、robosuite 1.5.2 和 Python 3.10，建立可供脚本策略和 LeWM 使用的 `reset()` / `step(action)` 环境。
-当前实现环境、键盘操作、状态与接触事件记录；自动抓握开门策略、训练数据集、LeWM 训练和 CEM 规划尚未接入。
+当前支持键盘操作、状态与接触事件记录和脚本开门。训练数据集、LeWM 训练和 CEM 规划待接入。
 
 ## 场景与任务
 
-场景由 Panda 七自由度机械臂、双指夹爪、桌面、固定门框、门板、杠杆式把手及旋转锁舌组成。
-门板和把手都是被动关节。锁舌通过与门框的物理接触阻挡开门，把手转动后锁舌可以绕开门框；代码没有通过角度阈值切换锁定约束，也没有给门和把手添加执行器。
+场景由 Panda 七自由度机械臂、双指夹爪、桌面、固定门框、门板、圆座执手及滑动弹簧斜舌组成。
+下压执手带动方轴，单向传动将斜舌缩回门边，随后可拉门；水平或上抬时，斜舌平面被门框扣板挡住。松手后把手与斜舌分别由弹簧复位。关门时，斜舌的斜面受扣板挤压而退让，越过扣板后再次弹出。三个关节都由物理作用驱动。
 
 | 参数 | 当前设置 |
 | --- | --- |
 | 门板尺寸 | 0.44 × 0.04 × 0.58 m |
 | 门板质量 | 约 2.43 kg，沿用上游参数 |
 | 门铰链范围 | 0～90°，MuJoCo 软约束可能产生少量越界 |
-| 把手关节范围 | 约 −90～90°，带回位弹簧、摩擦和阻尼 |
+| 把手关节范围 | 水平 0° 至下压约 40°，带回位弹簧、摩擦和阻尼 |
 | 物理步长 | 0.002 s，500 Hz |
 | 策略频率 | 20 Hz，每次动作推进 25 个物理步 |
-| 默认初始状态 | 固定门的位置、方向和机器人姿态 |
+| 默认初始状态 | 固定门的位置、方向和机器人姿态；Panda 基座相对原桌面配置沿世界 X、Y 平移 −0.14、−0.15 m，为下压后拉门留出空间 |
 | 成功条件 | 连续 5 个控制步采样到门角度 ≥60° |
 | 回合长度 | 默认 1000 个控制步，即 50 s |
 
@@ -51,6 +51,36 @@ PYTHONPATH= .venv/bin/python -m door_task.check
 相机离屏渲染需要可用的 OpenGL 后端；本机已验证 `MUJOCO_GL=egl`。不启用 `--camera` 的无窗口运行不需要图形显示服务。
 打开交互窗口需要在有桌面显示权限的终端运行；若报 `X11: Failed to open display`，可先用 `--headless` 检查物理环境。
 依赖沿用项目已有环境，版本固定文件位于 `mujoco_gripper_demo/requirements.txt`。
+
+## 脚本开门
+
+在内层项目目录运行。默认无窗口，达到环境的成功条件就结束，超过 400 个控制步则报告失败。
+
+```bash
+PYTHONPATH= .venv/bin/python -m door_task.scripted_policy
+PYTHONPATH= .venv/bin/python -m door_task.scripted_policy --randomize --seed 100 --episodes 50 --report outputs/scripted/randomized.json
+MUJOCO_GL=egl PYTHONPATH= .venv/bin/python -m door_task.scripted_policy --gif outputs/downpress/demo.gif
+```
+
+每个回合使用 `--seed` 加回合序号作为种子。报告记录初始把手位置、各阶段起始步、最终角度和成功标记。任一回合超时，命令返回非零退出码。GIF 记录首个回合。
+
+脚本用仿真提供的关节轴和锚点计算末端目标。Panda 先张开夹爪斜向接近把手，再闭合夹爪。连续检测到双指接触后，夹爪沿把手转轴向下压。下压角达到 0.53 rad（约 30°）且仍有双指接触时，策略开始沿铰链圆弧拉门，直至门角连续 5 个控制步达到 60°。报告的 `pull_start` 保存开始拉门时的下压角、抓取点下降距离、斜舌缩回量和门角。
+
+若要接入轨迹采集，在每次 `env.reset()` 后用初始观测创建策略，然后在每个控制步调用一次：
+
+```python
+from door_task.scripted_policy import ScriptedDoorPolicy
+
+obs = env.reset()
+policy = ScriptedDoorPolicy(env, obs)
+while True:
+    action = policy.action(obs)
+    next_obs, reward, done, info = env.step(action)
+    # 在这里记录 obs、action、next_obs 和 info
+    obs = next_obs
+    if done or info["success"]:
+        break
+```
 
 ## 键盘操作
 
@@ -110,7 +140,7 @@ finally:
 夹爪指令 −1 表示张开，+1 表示闭合。控制器显式使用世界坐标系。
 
 观测包含机器人关节位置、速度、末端位置和四元数、夹爪位置，以及 `handle_pos`、`handle_qpos`、`hinge_qpos`。
-`task_state` 的字段顺序由 `environment.TASK_STATE_FIELDS` 给出，包含门和把手的角度 / 角速度、双指接触数、锁舌接触数和法向力、阶段标签及成功标记。
+`task_state` 的字段顺序由 `environment.TASK_STATE_FIELDS` 给出，末尾新增斜舌缩回量 `bolt_retraction_m`（米，向内为正），其余字段包含门和把手的角度 / 角速度、双指接触数、锁舌接触数和法向力、阶段标签及成功标记。
 `info["task_state"]` 提供同一组数据的命名字典及仿真时间。角度单位为 rad，角速度为 rad/s，法向力为 N。
 
 默认图像遵循 robosuite 的 OpenGL 行方向；需要通常的上到下图像时使用 `image[::-1].copy()`，或统一设置 robosuite 的图像约定。
@@ -129,7 +159,7 @@ finally:
 
 | 标签 | 定义与限制 |
 | --- | --- |
-| `handle_turned` | 把手角度绝对值 ≥1.25 rad，是可调的阶段阈值，不能单独证明解锁 |
+| `handle_turned` | 正向下压角 ≥0.53 rad，是可调的阶段阈值，不能单独证明解锁 |
 | `door_released` | 门角度 >0.05 rad，超过本模型在检查力矩下的锁舌阻挡区间 |
 | `door_motion_started` | 门角度 >0.04 rad 且角速度绝对值 >0.02 rad/s 时的上升沿 |
 | `success` | 达到开门角度并满足连续控制步数量 |
@@ -151,10 +181,12 @@ finally:
 | `validation.json` | 运行 `python -m door_task.check` 后生成的检查报告 |
 
 状态 CSV 和预览图用于环境检查，尚不是包含完整 `(obs_t, action_t, obs_t+1)` 图像序列的训练数据集。
-下一步应在此接口上实现有反馈的脚本策略，再保存对齐的图像、动作、下一帧与事件标签。
+采集训练数据时，可逐步调用脚本策略，在执行每个动作前后保存对齐的图像与事件标签。
 
 检查程序验证：完整场景稳定步进、固定初始状态可重现、末端沿世界 X 方向移动、夹爪闭合、非法动作拒绝、成功保持时间及重置、物理步接触事件和法向力。
-它还直接加载同一份门 MJCF，对隔离的门机构施加诊断力矩，比较未转把手 / 已转把手时的开门角度，并验证回位弹簧。
-诊断直接设置把手初始角度、施加外力；成功条件测试直接准备开门状态。这些检查不代表机械臂已经学会或通过脚本完成开门，不可作为操作示范数据。
+它还直接加载同一份门 MJCF，对隔离的门机构施加诊断力矩，比较未压、上抬、浅压和充分下压后的门角，并验证松手回位、斜舌退让以及关门后重新入扣。
+隔离机构检查使用诊断力矩；完整环境中的成功保持时间由 Panda 的实际动作验证。这些检查不代表机械臂已经学会或通过脚本完成开门，不可作为操作示范数据。
 
 实现参考：[robosuite 自定义环境](https://robosuite.ai/docs/tutorials/add_environment.html)、[MuJoCo 接触模型](https://mujoco.readthedocs.io/en/3.3.0/computation/index.html#collision-detection)。
+
+旧版向上抬把手的轨迹具有不同的动力学。采集时请用独立目录，并保存本版机构标识 `downward_lever_slide_v1`。

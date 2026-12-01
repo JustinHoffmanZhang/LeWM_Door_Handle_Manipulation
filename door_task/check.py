@@ -7,47 +7,61 @@ import mujoco
 import numpy as np
 
 from .environment import TASK_STATE_FIELDS, make_env
+from .scripted_policy import ScriptedDoorPolicy
 
 
 def check_fixture():
     """Isolate the exact project MJCF to test the mechanism without robot interference."""
     model = mujoco.MjModel.from_xml_path(str(Path(__file__).parent / "assets" / "lever_door.xml"))
-    assert model.nv == 2 and model.nu == 0, "Door and handle must both be passive"
-    hinge = model.joint("hinge").id
-    handle = model.joint("latch_joint").id
-    hq, lq = model.jnt_qposadr[[hinge, handle]]
+    assert model.nv == 3 and model.nu == 0, "Hinge, spindle and bolt must be passive"
+    hinge, handle, bolt = (model.joint(name).id for name in ("hinge", "latch_joint", "bolt_slide"))
+    hq, lq, bq = model.jnt_qposadr[[hinge, handle, bolt]]
     hd, ld = model.jnt_dofadr[[hinge, handle]]
     results = {}
-    for name, target in (("locked", 0.0), ("turned", 1.4)):
+    for name, target in (("neutral", 0), ("lift", -0.25), ("shallow_press", 0.25), ("press", 0.62)):
         data = mujoco.MjData(model)
-        data.qpos[lq] = target
         mujoco.mj_forward(model, data)
-        peak, contact_steps = 0.0, 0
-        for _ in range(round(6.0 / model.opt.timestep)):
-            # Diagnostic external torques applied to the isolated fixture only.
-            data.qfrc_applied[hd] = 0.5
-            data.qfrc_applied[ld] = 20 * (target - data.qpos[lq]) - data.qvel[ld]
+        tip = model.site("handle").id
+        start_height = data.site_xpos[tip, 2]
+        peak = 0.0
+        for step in range(3700):
+            # Let the spindle settle before the same diagnostic pull in every trial.
+            data.qfrc_applied[hd] = 0.5 if step >= 700 else 0.0
+            data.qfrc_applied[ld] = 16 * (target - data.qpos[lq]) - 0.6 * data.qvel[ld]
             mujoco.mj_step(model, data)
-            assert np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all()
             peak = max(peak, float(data.qpos[hq]))
-            contact_steps += int(data.ncon > 0)
-        results[name] = {"max_door_angle_rad": peak, "final_door_angle_rad": float(data.qpos[hq]),
-                         "final_handle_angle_rad": float(data.qpos[lq]), "contact_steps": contact_steps}
-    assert results["locked"]["max_door_angle_rad"] < 0.05, "Latch did not block the door"
-    assert results["locked"]["contact_steps"] > 0, "No physical latch contact"
-    assert results["turned"]["final_door_angle_rad"] > np.pi / 3, "Turned handle did not release the door"
-    data = mujoco.MjData(model)
-    data.qpos[lq] = 1.0
-    for _ in range(round(6.0 / model.opt.timestep)):
+        results[name] = dict(max_door_angle_rad=peak, handle_angle_rad=float(data.qpos[lq]),
+                             bolt_retraction_m=float(data.qpos[bq]),
+                             tip_drop_m=float(start_height - data.site_xpos[tip, 2]))
+    for name in ("neutral", "lift", "shallow_press"):
+        assert results[name]["max_door_angle_rad"] < 0.03, name
+    assert results["press"]["max_door_angle_rad"] > np.pi / 3
+    assert results["press"]["bolt_retraction_m"] > 0.011
+    assert results["press"]["tip_drop_m"] > 0.04
+
+    # Release, close against the bevel, then pull on the re-latched door.
+    data.qfrc_applied[:] = 0
+    for _ in range(1500):
         mujoco.mj_step(model, data)
-    assert abs(data.qpos[lq]) < 0.2, "Handle return spring did not restore the handle"
+    assert abs(data.qpos[lq]) < 0.06 and data.qpos[bq] < 0.002
     results["spring_return_angle_rad"] = float(data.qpos[lq])
+    peak_retraction = 0.0
+    for _ in range(2200):
+        data.qfrc_applied[hd] = -3.0 - data.qvel[hd]  # Damped closing effort.
+        mujoco.mj_step(model, data)
+        peak_retraction = max(peak_retraction, float(data.qpos[bq]))
+    assert peak_retraction > 0.01 and abs(data.qpos[hq]) < 0.01
+    data.qfrc_applied[hd] = 0.5
+    for _ in range(1200):
+        mujoco.mj_step(model, data)
+    assert abs(data.qpos[hq]) < 0.03 and data.qpos[bq] < 0.002
+    results["relatched_door_angle_rad"] = float(data.qpos[hq])
     results["diagnostic_only"] = True
     return results
 
 
 def check_environment():
-    env = make_env(horizon=200)
+    env = make_env(horizon=400)
     try:
         obs = env.reset()
         initial_qpos = env.sim.data.qpos.copy()
@@ -57,9 +71,9 @@ def check_environment():
         assert not env.get_task_state()["success"]
         action = np.zeros(env.action_dim)
         action[-1] = -1
-        for index in range(200):
+        for index in range(env.horizon):
             obs, _, done, info = env.step(action)
-            assert done == (index == 199)
+            assert done == (index == env.horizon - 1)
             np.testing.assert_allclose(obs["task_state"], [info["task_state"][key] for key in TASK_STATE_FIELDS])
             assert not info["success"]
         idle_state = env.get_task_state()
@@ -94,19 +108,24 @@ def check_environment():
             obs, _, _, _ = env.step(action)
         closed_width = float(obs["robot0_gripper_qpos"][0] - obs["robot0_gripper_qpos"][1])
         assert closed_width < open_width - 0.01, "Gripper did not close"
-        env.reset()
         action[-1] = -1
 
-        # Verify the dwell-time criterion and its reset using a prepared open state.
-        # This is a criterion check, not a robot-generated successful episode.
-        env.sim.data.qpos[env.hinge_qpos_addr] = 1.2
-        env.sim.forward()
-        for index in range(env.success_hold_steps):
-            obs, _, _, info = env.step(action)
-            assert info["success"] == (index == env.success_hold_steps - 1)
+        # Count qualifying samples during a robot rollout (teleporting the door
+        # alone can put it inside the arm). Use the same pre/post-step API as a collector.
+        obs = env.reset()
+        policy = ScriptedDoorPolicy(env, obs)
+        consecutive = 0
+        for _ in range(env.horizon):
+            obs, _, done, info = env.step(policy.action(obs))
+            above = info["task_state"]["door_angle"] >= env.success_angle
+            consecutive = consecutive + 1 if above else 0
+            assert info["success"] == (consecutive >= env.success_hold_steps)
+            if info["success"] or done:
+                break
+        assert info["success"]
         assert "success" in info["events"]
         obs = env.reset()
-        assert not env.get_task_state()["success"] and obs["task_state"][-1] == 0
+        assert not env.get_task_state()["success"] and obs["task_state"][TASK_STATE_FIELDS.index("success")] == 0
 
         # Exercise actual latch contact through the environment's physics-step hooks.
         # External torque here is diagnostic, never part of the action interface.
@@ -124,7 +143,7 @@ def check_environment():
         assert env.get_task_state()["latch_normal_force"] > 0
         env.reset()
         assert env._physics_events == [] and np.all(env.sim.data.qfrc_applied == 0)
-        return {"idle_steps": 200, "idle_final_state": idle_state,
+        return {"idle_steps": env.horizon, "idle_final_state": idle_state,
                 "reset_reproducible": True, "invalid_actions_rejected": True,
                 "success_hold_and_reset": True, "physics_contact_events": contact_events,
                 "world_x_action_eef_delta_m": eef_delta.tolist(),

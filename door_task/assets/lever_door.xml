@@ -1,29 +1,51 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adapted from robosuite 1.5.2 objects/door_lock.xml; see ../NOTICE.md.
-     All angles are radians in the assembled robosuite model.
-     The latch is blocked by the left frame post through physical contact.
-     There is no actuator or software lock on either object joint. -->
+<!-- Tabletop passage door. Local +Y spindle rotation lowers the lever.
+     Dimensions are metres. The bolt flat bears on the keeper when pulled. -->
 <mujoco model="lever_door">
   <compiler angle="radian"/>
+  <asset>
+    <!-- Bolt nose: flat opening face (-Y), bevel on the closing face. -->
+    <mesh name="bolt_nose" vertex="-0.014 -0.005 -0.008  -0.014 -0.005 0.008
+      -0.014 -0.002 -0.008  -0.014 -0.002 0.008  0 0.005 -0.008  0 0.005 0.008
+      0 -0.005 -0.008  0 -0.005 0.008"/>
+  </asset>
+  <!-- One-way follower: x_bolt >= 0.026 * spindle_angle. The closing
+       bevel can push the spring bolt inward independently of the lever. -->
+  <tendon>
+    <fixed name="spindle_follower" limited="true" range="0 0.030" solreflimit="0.004 1">
+      <joint joint="bolt_slide" coef="1"/>
+      <joint joint="latch_joint" coef="-0.026"/>
+    </fixed>
+  </tendon>
   <worldbody>
     <body>
       <body name="object">
         <body name="frame" pos="0 0.22 0" quat="0.707388 0 0 -0.706825">
-          <geom name="r_frame" type="cylinder" size="0.03 0.3" pos="0.555 0 0" group="0" rgba="0.24 0.28 0.32 1"/>
-          <geom name="l_frame" type="cylinder" size="0.03 0.3" pos="0.045 0 0" group="0" rgba="0.24 0.28 0.32 1"/>
-          <geom name="top_frame" type="box" size="0.285 0.03 0.025" pos="0.3 0 0.325" group="0" rgba="0.24 0.28 0.32 1"/>
+          <geom name="r_frame" type="box" size="0.025 0.027 0.30" pos="0.550 0 0" group="0" rgba="0.40 0.29 0.20 1"/>
+          <geom name="l_frame" type="box" size="0.020 0.027 0.30" pos="0.046 0 0" group="0" rgba="0.40 0.29 0.20 1"/>
+          <geom name="jamb_upper" type="box" size="0.005 0.027 0.157" pos="0.071 0 0.143" group="0" rgba="0.40 0.29 0.20 1"/>
+          <geom name="jamb_lower" type="box" size="0.005 0.027 0.132" pos="0.071 0 -0.168" group="0" rgba="0.40 0.29 0.20 1"/>
+          <geom name="strike" type="box" size="0.0055 0.009 0.011" pos="0.0715 -0.017 -0.025" group="0" rgba="0.64 0.65 0.66 1"/>
+          <geom name="top_frame" type="box" size="0.285 0.027 0.025" pos="0.3 0 0.325" group="0" rgba="0.40 0.29 0.20 1"/>
+          <geom name="hinge_upper" type="cylinder" size="0.006 0.032" pos="0.522 -0.024 0.20" group="1" contype="0" conaffinity="0" rgba="0.58 0.59 0.60 1"/>
+          <geom name="hinge_lower" type="cylinder" size="0.006 0.032" pos="0.522 -0.024 -0.20" group="1" contype="0" conaffinity="0" rgba="0.58 0.59 0.60 1"/>
           <body name="door" pos="0.3 0 0">
             <inertial pos="0.0296816 -0.00152345 0" quat="0.701072 0 0 0.713091" mass="2.43455" diaginertia="0.0913751 0.0521615 0.043714"/>
-            <joint name="hinge" type="hinge" pos="0.255 0 0" axis="0 0 1" range="0 1.57079632679" damping="0.1" frictionloss="0.02" limited="true"/>
+            <joint name="hinge" type="hinge" pos="0.222 -0.024 0" axis="0 0 1" range="0 1.57079632679" damping="0.1" frictionloss="0.02" limited="true"/>
             <geom name="panel" type="box" size="0.22 0.02 0.29" friction="1 0.005 0.0001" group="0" rgba="0.25 0.48 0.61 1"/>
+            <geom name="rose" type="cylinder" fromto="-0.175 -0.020 -0.025 -0.175 -0.027 -0.025" size="0.026" group="0" rgba="0.67 0.69 0.70 1"/>
+            <geom name="inside_rose" type="cylinder" fromto="-0.175 0.020 -0.025 -0.175 0.027 -0.025" size="0.026" group="0" rgba="0.67 0.69 0.70 1"/>
             <body name="latch" pos="-0.175 0 -0.025">
-              <inertial pos="-0.017762 0.0138544 0" quat="0.365653 0.605347 -0.36522 0.605365" mass="0.1" diaginertia="0.0483771 0.0410001 0.0111013"/>
-              <joint name="latch_joint" type="hinge" axis="0 1 0" range="-1.57 1.57" frictionloss="0.1" damping="0.05" limited="true" springref="0" stiffness="1"/>
-              <geom name="handle_base" type="cylinder" fromto="0 0.0625 0 0 -0.125 0" size="0.025" group="0" rgba="0.75 0.78 0.8 1"/>
-              <geom name="handle" type="box" size="0.075 0.015 0.02" pos="0.075 -0.10 0" friction="1 0.005 0.0001" group="0" rgba="0.9 0.65 0.22 1"/>
-              <geom name="latch" type="box" size="0.025 0.0125 0.03125" pos="-0.03125 0.05 0" quat="0.707388 0 0.706825 0" group="0" rgba="0.75 0.78 0.8 1"/>
-              <geom name="latch_tip" type="cylinder" size="0.025 0.0125" pos="-0.0625 0.05 0" quat="0.707388 0.706825 0 0" group="0" rgba="0.75 0.78 0.8 1"/>
-              <site name="handle" pos="0.125 -0.10 0" size="0.008" rgba="0 1 0 0"/>
+              <joint name="latch_joint" type="hinge" axis="0 1 0" range="0 0.70" limited="true" solreflimit="0.004 1" stiffness="3.0" damping="0.12" frictionloss="0.015" armature="0.001"/>
+              <geom name="handle_base" type="capsule" fromto="0 -0.028 0 0 -0.079 0" size="0.012" mass="0.06" group="0" rgba="0.65 0.68 0.70 1"/>
+              <geom name="handle" type="capsule" fromto="0 -0.079 0 0.130 -0.079 0" size="0.013" mass="0.085" friction="1 0.005 0.0001" group="0" rgba="0.73 0.75 0.77 1"/>
+              <geom name="inside_neck" type="capsule" fromto="0 0.028 0 0 0.079 0" size="0.012" mass="0.06" group="0" rgba="0.65 0.68 0.70 1"/>
+              <geom name="inside_lever" type="capsule" fromto="0 0.079 0 0.130 0.079 0" size="0.013" mass="0.085" group="0" rgba="0.73 0.75 0.77 1"/>
+              <site name="handle" pos="0.105 -0.079 0" size="0.006" rgba="0 1 0 0"/>
+            </body>
+            <body name="bolt" pos="-0.22 0 -0.025">
+              <joint name="bolt_slide" type="slide" axis="1 0 0" range="0 0.019" limited="true" stiffness="120" springref="-0.004" damping="0.6"/>
+              <geom name="latch_tip" type="mesh" mesh="bolt_nose" mass="0.025" group="0" rgba="0.73 0.71 0.63 1"/>
             </body>
           </body>
         </body>
