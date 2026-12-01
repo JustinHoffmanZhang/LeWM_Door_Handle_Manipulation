@@ -1,7 +1,7 @@
 # 门把手操作环境
 
 使用 MuJoCo 3.3.0、robosuite 1.5.2 和 Python 3.10，建立可供脚本策略和 LeWM 使用的 `reset()` / `step(action)` 环境。
-当前支持键盘操作、状态与接触事件记录和脚本开门。训练数据集、LeWM 训练和 CEM 规划待接入。
+当前支持 RGB 观测、状态与接触事件记录和脚本开门。HDF5 轨迹导出和首版视觉模型训练见[创建数据集与全量训练](../README.md#创建数据集与全量训练)。CEM 闭环规划待接入。
 
 ## 场景与任务
 
@@ -148,6 +148,44 @@ finally:
 
 设置 `make_env(randomize_placement=True, seed=...)` 或使用 `--randomize --seed 3`，可在每次重置时对门的位置、朝向做小范围随机化。
 相同种子对应相同随机序列；默认关闭随机化，便于先调试操作策略。
+
+## 训练传感器
+
+`make_env(training_sensors=True)` 启用低维传感器，支持无图形环境。加上 `camera_obs=True` 可同时获取固定相机和 Panda 腕部相机的 RGB 与配准深度。默认的 `camera_obs=True` 单独使用时仍只渲染固定 RGB。以上观测在重置时刻以及每个控制步结束时采样，频率为 20 Hz。
+
+在内层项目目录用 `MUJOCO_GL=egl PYTHONPATH= .venv/bin/python` 启动 Python：
+
+```python
+from door_task import make_env
+from door_task.scripted_policy import ScriptedDoorPolicy
+from door_task.sensors import training_observation
+
+env = make_env(camera_obs=True, training_sensors=True)
+try:
+    obs = env.reset()
+    expert = ScriptedDoorPolicy(env, obs)
+    before = training_observation(obs)
+    action = expert.action(obs)
+    next_obs, reward, done, info = env.step(action)
+    after = training_observation(next_obs)
+    # 一条转移为 (before, action, after)，info 可另存为仿真评估标签。
+finally:
+    env.close()
+```
+
+| 训练样本字段 | 形状与含义 |
+| --- | --- |
+| `pixels`、`pixels_wrist` | 两个视角各自的 256×256×3 RGB，uint8，左上角为原点 |
+| `depth_m`、`depth_m_wrist` | 各自 RGB 对齐的 256×256×1 光轴深度，float32，米；理想渲染深度 |
+| `proprio` | 23 维 float32，依次为 7 关节角（rad）、7 关节速度（rad/s）、世界系夹持点位置（m，3）、夹持点姿态（xyzw，4）、夹爪总宽度（m）及开合速度（m/s，正值为张开） |
+| `wrist_wrench` | 6 维，夹爪 `ft_frame` 局部坐标系的原始力 Fx/Fy/Fz（N）与力矩 Tx/Ty/Tz（N·m）；包括负载、重力和运动响应 |
+| `fingerpad_normal_force` | 2 维，左、右指垫各自感知区域内的总法向接触力（N），可感知任意物体或对侧指垫 |
+| `wrist_imu` | 6 维，同一腕部局部系的加速度计读数（含重力效应，m/s²）和角速度（rad/s） |
+| `time_s` | 回合内仿真时间（秒），用于对齐图像、状态和动作，reset 后回到零 |
+
+原始 `obs` 的深度键为 `agentview_depth_m`、`robot0_eye_in_hand_depth_m`，图像行方向遵循 robosuite 的设置。`training_observation` 统一 RGB 与深度的行方向，只选取上表中的观测。门角、锁舌缩回量、接触对象身份、成功标记继续从任务诊断接口读取。腕部力与触觉为控制步末端的瞬时值，区间内的力峰值可能出现在两次采样之间。
+
+LeWM 纯视觉基线可先使用 `pixels` 和对应的七维动作。融合腕部画面、深度、触觉或本体状态需要在数据加载与模型中显式接入这些字段。真机对应的腕力需统一载荷补偿与坐标系，指垫触觉、IMU 和深度则取决于实际安装的传感器。
 
 ## 接触与阶段标签
 

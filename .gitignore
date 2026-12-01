@@ -23,6 +23,8 @@ dist/
 /data/
 /datasets/
 /checkpoints/
+# Door HDF5 episodes, previews and full optimizer checkpoints are local.
+# The training script builds a separate Git tree for publishable model weights.
 /outputs/
 /runs/
 /wandb/

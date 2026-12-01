@@ -10,9 +10,12 @@ from robosuite.environments.manipulation.manipulation_env import ManipulationEnv
 from robosuite.models.arenas import TableArena
 from robosuite.models.objects import DoorObject, MujocoXMLObject
 from robosuite.models.tasks import ManipulationTask
+from robosuite.utils.camera_utils import get_real_depth_map
 from robosuite.utils.observables import Observable, sensor
 from robosuite.utils.placement_samplers import UniformRandomSampler
 
+
+from .sensors import CAMERAS, install_sensors, robot_observables
 
 TASK_STATE_FIELDS = (
     "door_angle", "door_velocity", "handle_angle", "handle_velocity",
@@ -46,13 +49,14 @@ class DoorHandleEnv(Door):
     door_released flag means the door has passed the latch's closed-door stop.
     """
 
-    def __init__(self, *, camera_obs=False, seed=0, horizon=1000,
+    def __init__(self, *, camera_obs=False, training_sensors=False, seed=0, horizon=1000,
                  randomize_placement=False, success_angle=np.pi / 3,
                  success_hold_seconds=0.25):
         if not 0.05 < success_angle < np.pi / 2:
             raise ValueError("success_angle must be between 0.05 and pi/2 radians")
         if horizon < 1 or success_hold_seconds <= 0:
             raise ValueError("horizon and success_hold_seconds must be positive")
+        self.training_sensors = training_sensors
         self.randomize_placement = randomize_placement
         self.success_angle = float(success_angle)
         self.success_hold_steps = max(1, int(np.ceil(success_hold_seconds * 20)))
@@ -68,7 +72,8 @@ class DoorHandleEnv(Door):
             robots="Panda", controller_configs=config, initialization_noise=None,
             use_latch=True, use_object_obs=True, use_camera_obs=camera_obs,
             has_renderer=False, has_offscreen_renderer=camera_obs,
-            camera_names="agentview", camera_heights=256, camera_widths=256,
+            camera_names=list(CAMERAS) if training_sensors and camera_obs else "agentview",
+            camera_depths=training_sensors and camera_obs, camera_heights=256, camera_widths=256,
             control_freq=20, horizon=horizon, reward_shaping=True,
             hard_reset=False, seed=seed,
         )
@@ -105,6 +110,8 @@ class DoorHandleEnv(Door):
 
         # robosuite merges object bodies and assets, but omits object tendons.
         self.model.tendon.extend(self.door.tendon)
+        if self.training_sensors:
+            install_sensors(self.model, self.robots[0].gripper["right"])
 
     def _setup_references(self):
         super()._setup_references()
@@ -146,7 +153,23 @@ class DoorHandleEnv(Door):
         observables["task_state"] = Observable(
             name="task_state", sensor=task_state, sampling_rate=self.control_freq,
         )
+        if self.training_sensors:
+            observables.update(robot_observables(self))
         return observables
+
+    def _create_camera_sensors(self, cam_name, cam_w, cam_h, cam_d, cam_segs, modality="image"):
+        readers, names = super()._create_camera_sensors(cam_name, cam_w, cam_h, cam_d, cam_segs, modality)
+        if self.training_sensors and cam_d:
+            index = names.index(cam_name + "_depth")
+            read_buffer = readers[index]
+
+            @sensor(modality=modality)
+            def depth_m(cache):
+                return get_real_depth_map(self.sim, read_buffer(cache)).astype(np.float32)
+
+            readers[index] = depth_m
+            names[index] = cam_name + "_depth_m"
+        return readers, names
 
     def _contact_state(self, include_forces=True):
         data = self.sim.data
