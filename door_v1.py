@@ -1,6 +1,7 @@
 """Create or extend the local RGB-D door dataset on the Ubuntu system partition."""
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
 import csv
 import fcntl
 import json
@@ -13,6 +14,8 @@ import h5py
 import numpy as np
 import psutil
 
+from door_scenes import scene_for
+
 GIB = 1024**3
 HORIZON = 320
 VERSION = "door-rgbd-v1"
@@ -22,10 +25,13 @@ FRAME_BOUND = 1024**2
 GB = 10**9
 PROJECT = Path(__file__).resolve().parent
 DATA = PROJECT / "outputs" / "door_v1"
+SCENE_DATA = DATA.with_name("door_scenes_v1")
+SCENE_VERSION = "door-rgbd-scenes-v1"
 TRAIN_HEADROOM = 2 * GB
 
 
 def storage_options(parser):
+    parser.add_argument("--legacy", action="store_true", help="使用原有单场景数据和断点")
     parser.add_argument("--max-gb", type=int, default=120, choices=range(1, 121),
                         metavar="1..120", help="整个项目的容量上限，十进制 GB")
     parser.add_argument("--reserve-gb", type=int, default=30, help="Ubuntu 系统盘保留空间，最低 30 GB")
@@ -33,10 +39,10 @@ def storage_options(parser):
 
 
 def setup(args):
-    args.out = DATA
+    args.out = DATA if args.legacy else SCENE_DATA
     if args.reserve_gb < 30:
         raise ValueError("--reserve-gb 最低为 30 GB。")
-    for path in (PROJECT, PROJECT / ".git", DATA.parent, DATA, DATA / "episodes", DATA / "full"):
+    for path in (PROJECT, PROJECT / ".git", DATA, args.out.parent, args.out, args.out / "episodes", args.out / "full"):
         if path.is_symlink() or (path.exists() and path.stat().st_dev != Path("/").stat().st_dev):
             raise ValueError(f"项目、Git 和输出必须直接位于 Ubuntu 系统分区：{path}")
     if not (PROJECT / ".git").is_dir():
@@ -53,11 +59,13 @@ def project_bytes():
 @contextmanager
 def pipeline_lock(root):
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".pipeline.lock").open("a") as lock:
+    # Reuse the pilot lock so older running collectors also protect the shared disk budget.
+    DATA.mkdir(parents=True, exist_ok=True)
+    with (DATA / ".pipeline.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError("另一个采集或训练进程正在使用这些轨迹。") from None
+            raise ValueError("已有采集或训练进程正在使用项目磁盘配额，请待其结束后运行。") from None
         yield
 
 
@@ -95,8 +103,9 @@ def split_for(index):
     return {1: "val", 2: "test"}.get(index % 10, "train")
 
 
-def protocol(index):
-    return "early_pull" if index % 4 == 3 else "expert"
+def protocol(index, legacy):
+    position = index if legacy else index // 10 + index % 10
+    return "early_pull" if position % 4 == 3 else "expert"
 
 
 def episode_path(root, index):
@@ -109,14 +118,18 @@ def collect_one(path, index, seed, args):
     from door_task.scripted_policy import ScriptedDoorPolicy
     from door_task.sensors import training_observation
 
-    env = make_env(training_sensors=True, camera_obs=True, randomize_placement=True,
+    scene = None if args.legacy else scene_for(index)
+    env = make_env(scene=scene.name if scene else None, training_sensors=True, camera_obs=True, randomize_placement=True,
                    seed=seed, horizon=HORIZON)
     try:
         obs = env.reset()
         policy = ScriptedDoorPolicy(env, obs)
-        variant = protocol(index)
+        variant = protocol(index, args.legacy)
         with h5py.File(path, "w", rdcc_nbytes=1024**2) as f:
-            f.attrs.update(version=VERSION, index=index, seed=seed, split=split_for(index),
+            if scene:
+                f.attrs.update(scene=scene.name, scene_config=json.dumps(asdict(scene), sort_keys=True))
+            f.attrs.update(version=SCENE_VERSION if scene else VERSION, index=index, seed=seed,
+                           split=scene.split if scene else split_for(index),
                            protocol=variant, control_hz=env.control_freq, randomize=True,
                            initial_handle_xyz_m=obs["handle_pos"], mechanism="downward_lever_slide_v1",
                            diagnostic_fields=json.dumps(TASK_STATE_FIELDS),
@@ -168,7 +181,8 @@ def collect_one(path, index, seed, args):
 
 def episode_record(path, root):
     with h5py.File(path, "r") as f:
-        if f.attrs.get("version") != VERSION:
+        legacy = root == DATA
+        if f.attrs.get("version") != (VERSION if legacy else SCENE_VERSION):
             raise ValueError(f"不支持的数据版本: {path}")
         n = int(f.attrs["steps"])
         if n < 3 or f["action"].shape != (n, 7) or any(
@@ -176,7 +190,15 @@ def episode_record(path, root):
         ):
             raise ValueError(f"轨迹长度错误: {path}")
         row = {k: f.attrs[k] for k in ("index", "seed", "split", "protocol", "steps", "success")}
-        if path != episode_path(root, int(row["index"])) or row["split"] != split_for(row["index"]):
+        index = int(row["index"])
+        expected_split = split_for(index)
+        if not legacy:
+            scene = scene_for(index)
+            row["scene"] = f.attrs["scene"]
+            if row["scene"] != scene.name or json.loads(f.attrs["scene_config"]) != asdict(scene):
+                raise ValueError(f"场景配置不匹配：{path}")
+            expected_split = scene.split
+        if path != episode_path(root, index) or row["split"] != expected_split:
             raise ValueError(f"回合编号或划分错误：{path}")
         return dict(path=str(path.relative_to(root)), **row)
 
@@ -213,7 +235,7 @@ def collect(args):
         require_space(args, upper + TRAIN_HEADROOM)
         if available_ram() < GIB:
             raise ValueError("可用内存不足 1 GiB，暂停采集。")
-        print(f"采集 {index+1}/{args.episodes}，seed={args.seed+index}，{protocol(index)}", flush=True)
+        print(f"采集 {index+1}/{args.episodes}，seed={args.seed+index}，{protocol(index, args.legacy)}", flush=True)
         try:
             collect_one(temp, index, args.seed + index, args)
             temp.replace(path)

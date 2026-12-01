@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from door_scenes import SCENES
 from .environment import HANDLE_PRESSED_RAD, make_env
 
 
@@ -88,8 +89,8 @@ class ScriptedDoorPolicy:
         return np.clip(np.r_[delta_pos, delta_rot, gripper], -1.0, 1.0)
 
 
-def run_episode(seed, randomize, horizon, gif=None):
-    env = make_env(seed=seed, randomize_placement=randomize, horizon=horizon,
+def run_episode(seed, randomize, horizon, gif=None, scene=None):
+    env = make_env(scene=scene, seed=seed, randomize_placement=randomize, horizon=horizon,
                    camera_obs=gif is not None)
     if gif is not None:
         from PIL import Image
@@ -121,7 +122,7 @@ def run_episode(seed, randomize, horizon, gif=None):
             frames[0].save(gif, format="GIF", save_all=True, append_images=frames[1:],
                            duration=200, loop=0)
         state = info["task_state"]
-        return dict(seed=seed, randomize=randomize, success=bool(info["success"]),
+        return dict(scene=scene, seed=seed, randomize=randomize, success=bool(info["success"]),
                     steps=step, mechanism="downward_lever_slide_v1", pull_start=release,
                     stage_start_steps=stages, initial_handle_xyz_m=initial_handle,
                     door_deg=float(np.rad2deg(state["door_angle"])),
@@ -132,6 +133,7 @@ def run_episode(seed, randomize, horizon, gif=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scene", choices=SCENES, help="Door configuration ID")
     parser.add_argument("--seed", type=int, default=0, help="First episode seed")
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--randomize", action="store_true", help="Randomize door placement")
@@ -144,7 +146,7 @@ def main():
     results = []
     for index in range(args.episodes):
         result = run_episode(args.seed + index, args.randomize, args.steps,
-                             args.gif if index == 0 else None)
+                             args.gif if index == 0 else None, args.scene)
         results.append(result)
         print(json.dumps(result), flush=True)
     successes = sum(result["success"] for result in results)

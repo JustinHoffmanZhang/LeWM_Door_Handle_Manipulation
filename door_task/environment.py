@@ -15,6 +15,7 @@ from robosuite.utils.observables import Observable, sensor
 from robosuite.utils.placement_samplers import UniformRandomSampler
 
 
+from door_scenes import SCENES
 from .sensors import CAMERAS, install_sensors, robot_observables
 
 TASK_STATE_FIELDS = (
@@ -29,7 +30,8 @@ HANDLE_PRESSED_RAD = 0.53
 
 
 class LeverDoorObject(DoorObject):
-    def __init__(self, name="Door"):
+    def __init__(self, name="Door", scene=None):
+        self.scene = scene
         # Reuse DoorObject's named-site interface with our project-owned MJCF.
         MujocoXMLObject.__init__(
             self, str(Path(__file__).parent / "assets" / "lever_door.xml"),
@@ -42,6 +44,38 @@ class LeverDoorObject(DoorObject):
         self.lock = True
 
 
+    def _get_object_subtree(self):
+        scene = self.scene
+        if scene is not None:
+            def node(tag, name):
+                return self.worldbody.find(f".//{tag}[@name='{name}']")
+
+            def offset_z(element, attr, delta):
+                values = list(map(float, element.get(attr).split()))
+                for i in range(2, len(values), 3):
+                    values[i] += delta
+                element.set(attr, " ".join(f"{v:.8g}" for v in values))
+
+            dz = scene.height_offset
+            for name in ("latch", "bolt"):
+                offset_z(node("body", name), "pos", dz)
+            offset_z(node("geom", "strike"), "pos", dz)
+            for name in ("rose", "inside_rose"):
+                offset_z(node("geom", name), "fromto", dz)
+            # Move the keeper opening with the bolt, retaining both outer jamb ends.
+            for name, sign in (("jamb_upper", -1), ("jamb_lower", 1)):
+                offset_z(node("geom", name), "pos", dz/2)
+                offset_z(node("geom", name), "size", sign*dz/2)
+            for name, y in (("handle", -.079), ("inside_lever", .079)):
+                node("geom", name).set("fromto", f"0 {y} 0 {scene.lever_length} {y} 0")
+            node("site", "handle").set("pos", f"{scene.lever_length-.025} -.079 0")
+            node("joint", "latch_joint").set("stiffness", str(scene.spring))
+            node("joint", "hinge").set("frictionloss", str(scene.hinge_friction))
+            self.tendon.find(".//joint[@joint='latch_joint']").set("coef", str(-scene.follower))
+            node("geom", "panel").set("rgba", scene.panel_rgb + " 1")
+        return super()._get_object_subtree()
+
+
 class DoorHandleEnv(Door):
     """Seven-dimensional OSC action on a passive spindle and sliding latch.
 
@@ -51,7 +85,10 @@ class DoorHandleEnv(Door):
 
     def __init__(self, *, camera_obs=False, training_sensors=False, seed=0, horizon=1000,
                  randomize_placement=False, success_angle=np.pi / 3,
-                 success_hold_seconds=0.25):
+                 success_hold_seconds=0.25, scene=None):
+        if scene is not None and scene not in SCENES:
+            raise ValueError(f"Unknown door scene: {scene}")
+        self.scene_config = SCENES.get(scene)
         if not 0.05 < success_angle < np.pi / 2:
             raise ValueError("success_angle must be between 0.05 and pi/2 radians")
         if horizon < 1 or success_hold_seconds <= 0:
@@ -96,7 +133,7 @@ class DoorHandleEnv(Door):
         camera_quat = np.empty(4)
         mujoco.mju_mat2Quat(camera_quat, np.column_stack((camera_x, camera_y, camera_z)).ravel())
         arena.set_camera("agentview", pos=camera_pos, quat=camera_quat)
-        self.door = LeverDoorObject()
+        self.door = LeverDoorObject(scene=self.scene_config)
         self.placement_initializer = UniformRandomSampler(
             name="DoorPlacement", mujoco_objects=self.door,
             x_range=[0.07, 0.09] if self.randomize_placement else [0.08, 0.08],

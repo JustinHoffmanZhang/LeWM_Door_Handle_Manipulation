@@ -12,7 +12,7 @@ import subprocess
 import sys
 import uuid
 
-from door_v1 import (GB, GIB, PROJECT, VERSION, available_ram, pipeline_lock, records,
+from door_v1 import (GB, GIB, PROJECT, SCENE_VERSION, VERSION, available_ram, pipeline_lock, records,
                      require_space, setup, storage_options)
 
 import h5py
@@ -211,7 +211,11 @@ def dataset_id(rows):
     # Stable across disk copies. Include the collection version and its per-episode identities.
     identity = [(int(r["index"]), int(r["seed"]), str(r["split"]), str(r["protocol"]),
                  int(r["steps"]), bool(r["success"])) for r in rows]
-    return hashlib.sha256(json.dumps([VERSION, identity]).encode()).hexdigest()[:16]
+    version = VERSION
+    if "scene" in rows[0]:
+        version = SCENE_VERSION
+        identity = [(*item, row["scene"]) for item, row in zip(identity, rows)]
+    return hashlib.sha256(json.dumps([version, identity]).encode()).hexdigest()[:16]
 
 
 def load_resume(path):
@@ -250,6 +254,8 @@ def fit(args, splits, device, batch, run, signature):
                       pixel_mean=PIXEL_MEAN, pixel_std=PIXEL_STD, sigreg_weight=0.09, seed=args.seed,
                       episodes={k:len(v) for k, v in splits.items()},
                       windows=dict(train=len(trainset), val=len(valset), test=len(testset)))
+        if "scene" in splits["train"][0]:
+            config["scenes"] = {k:sorted({row["scene"] for row in group}) for k, group in splits.items()}
         state = dict(run_id=f"{signature}-s{args.seed}-{uuid.uuid4().hex[:8]}", config=config,
                      history=[], best_epoch=0)
     config = state["config"]
