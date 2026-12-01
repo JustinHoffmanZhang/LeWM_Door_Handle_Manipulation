@@ -1,0 +1,72 @@
+{
+  "run_id": "d7a46c73d02ecf0c-s1000-b7a67f0b",
+  "config": {
+    "version": 2,
+    "dataset": "d7a46c73d02ecf0c",
+    "history": 3,
+    "image_size": 112,
+    "camera": "obs/pixels",
+    "action_dim": 7,
+    "action_mean": [
+      -0.016651581972837448,
+      0.11343791335821152,
+      0.012813227251172066,
+      -0.057472288608551025,
+      -0.011347356252372265,
+      0.030398698523640633,
+      -0.15461847186088562
+    ],
+    "action_std": [
+      0.4446925222873688,
+      0.4076414406299591,
+      0.3525717556476593,
+      0.25193068385124207,
+      0.15237459540367126,
+      0.14715148508548737,
+      0.987974226474762
+    ],
+    "pixel_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "pixel_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "sigreg_weight": 0.09,
+    "seed": 1000,
+    "episodes": {
+      "train": 5,
+      "val": 1,
+      "test": 1
+    },
+    "windows": {
+      "train": 986,
+      "val": 198,
+      "test": 198
+    }
+  },
+  "epoch": 1,
+  "best_epoch": 1,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.324276025952964,
+      "windows": 986,
+      "validation": {
+        "loss": 1.0691762118026464,
+        "prediction_mse": 0.08748083817537385,
+        "windows": 198
+      },
+      "device": "cuda",
+      "batch": 16,
+      "resources": {
+        "process_peak_rss_gib": 2.074127197265625,
+        "pytorch_peak_reserved_gib": 1.015625
+      }
+    }
+  ],
+  "test": null
+}
