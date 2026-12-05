@@ -1,5 +1,6 @@
 """Live monitor for one CEM evaluation process (pygame/SDL)."""
 from collections import deque
+import os
 
 import pygame
 
@@ -14,6 +15,9 @@ class CEMViewer:
     TARGET = (238, 188, 104)
 
     def __enter__(self):
+        # On X11 SDL may implement a plain window surface using GLX. Keep the
+        # UI framebuffer in software so MuJoCo can bind EGL on this thread.
+        os.environ["SDL_FRAMEBUFFER_ACCELERATION"] = "0"
         pygame.display.init()
         pygame.font.init()
         try:
