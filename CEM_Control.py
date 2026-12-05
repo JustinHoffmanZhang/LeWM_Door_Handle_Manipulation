@@ -53,7 +53,7 @@ class DoorCost:
 
 
 @torch.inference_mode()
-def run(args):
+def run(args, viewer=None):
     from door_task import make_env
     from door_task.sensors import training_observation
 
@@ -78,8 +78,11 @@ def run(args):
             raise ValueError("目标参考必须来自成功的训练回合。")
         images = f["obs/pixels"]
         targets = torch.cat([cost.encode(images[i:i+8]) for i in range(0, len(images), 8)])
+        if viewer:
+            preview = images[:, ::2, ::2, :]
     print(f"权重 {checkpoint} | epoch {saved['epoch']} | 目标图像 {args.reference}", flush=True)
     results = []
+    cancelled = False
     for seed in range(args.seed, args.seed + args.episodes):
         solver = CEMSolver(cost, num_samples=args.samples, topk=args.elites,
                            n_steps=args.iterations, device=device, seed=seed)
@@ -88,14 +91,24 @@ def run(args):
         env = make_env(scene=args.scene, camera_obs=True, training_sensors=True,
                        randomize_placement=True, horizon=args.steps, seed=seed)
         try:
-            def observe(obs):
-                return cost.encode(training_observation(obs)["pixels"][None])
+            sample = training_observation(env.reset())
+            z = cost.encode(sample["pixels"][None]).repeat(HISTORY, 1)
+            angle = float(np.rad2deg(env.get_task_state()["door_angle"]))
+            def draw(step_count, reference_index, success, terminal):
+                viewer.update(sample, preview[reference_index], scene=args.scene,
+                              episode=len(results)+1, episodes=args.episodes, seed=seed,
+                              step=step_count, steps=args.steps, epoch=saved["epoch"], angle=angle,
+                              threshold=float(np.rad2deg(env.success_angle)), success=success, terminal=terminal)
 
-            z = observe(env.reset()).repeat(HISTORY, 1)
+            if viewer:
+                draw(0, min(args.horizon, len(targets)-1), False, False)
             past = torch.zeros(HISTORY - 1, 7, device=device)
             warm = None
             max_angle = 0.
             for step in range(args.steps):
+                if viewer and not viewer.proceed():
+                    cancelled = True
+                    break
                 times = torch.arange(step + 1, step + 1 + args.horizon, device=device)
                 info = dict(history=z[None], past=past[None],
                             targets=targets[times.clamp_max(len(targets)-1)][None])
@@ -106,11 +119,17 @@ def run(args):
                 obs, _, done, status = env.step(action.numpy())
                 angle = float(np.rad2deg(status["task_state"]["door_angle"]))
                 max_angle = max(max_angle, angle)
+                sample = training_observation(obs)
+                if viewer:
+                    draw(step+1, min(step+args.horizon, len(targets)-1), status["success"], done)
                 if status["success"] or done:
                     break
                 warm = plan[:, 1:]
-                z = torch.cat((z[1:], observe(obs)))
+                z = torch.cat((z[1:], cost.encode(sample["pixels"][None])))
                 past = torch.cat((past[1:], action[None].to(device)))
+            if cancelled:
+                print(f"已退出，未完成的回合 seed={seed} 不计入成功率。")
+                break
             result = dict(seed=seed, steps=step+1, success=bool(status["success"]),
                           final_angle_deg=angle, max_angle_deg=max_angle)
             print(json.dumps(result), flush=True)
@@ -121,7 +140,10 @@ def run(args):
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(dict(checkpoint=str(checkpoint), epoch=saved["epoch"],
-                                              settings=vars(args), results=results), default=str, indent=2)+"\n")
+                                              settings=vars(args), results=results, cancelled=cancelled), default=str, indent=2)+"\n")
+
+    if viewer and not cancelled:
+        viewer.proceed(finished=True)
 
 
 if __name__ == "__main__":
@@ -137,10 +159,16 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--elites", type=int, default=6)
     parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument("--gui", action="store_true", help="打开实时控制窗口；空格暂停或继续，Esc 退出")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     if min(args.steps, args.episodes, args.horizon, args.iterations) < 1 or args.seed < 0:
         parser.error("步数、回合、规划时域和迭代数必须为正，种子非负。")
     if not 2 <= args.elites <= args.samples:
         parser.error("需要 2 <= elites <= samples。")
-    run(args)
+    if args.gui:
+        from cem_viewer import CEMViewer
+        with CEMViewer() as viewer:
+            run(args, viewer)
+    else:
+        run(args)

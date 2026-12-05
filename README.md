@@ -60,3 +60,13 @@ PYTHONPATH= MUJOCO_GL=egl .venv/bin/python -m door_task.scripted_policy --scene 
 ./train_full.sh --sync-only
 git ls-remote --heads origin 'models/door-v1/*'
 ```
+
+## CEM 控制可视化
+
+在 Ubuntu 桌面终端运行：
+
+```bash
+./CEM_Control --gui --scene door01 --report outputs/cem/door01.json
+```
+
+窗口并排显示固定相机、腕部相机和本次规划末步的参考目标。下方曲线显示最近 120 步门角，横线为成功角度阈值。点击按钮或按空格暂停、继续；按 Esc 或关闭窗口退出。最终画面保留到关闭窗口。报告中的成功率只统计已完成回合。批量无窗口评估时省略 `--gui`。
