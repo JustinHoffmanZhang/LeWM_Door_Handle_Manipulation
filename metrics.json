@@ -48,7 +48,7 @@
       "test": 19800
     }
   },
-  "epoch": 4,
+  "epoch": 5,
   "best_epoch": 4,
   "history": [
     {
@@ -106,6 +106,22 @@
       "validation": {
         "loss": 1.4402493228218631,
         "prediction_mse": 0.001411488391643578,
+        "windows": 19576
+      },
+      "device": "cuda",
+      "batch": 16,
+      "resources": {
+        "process_peak_rss_gib": 2.2288742065429688,
+        "pytorch_peak_reserved_gib": 1.013671875
+      }
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.06400120706706318,
+      "windows": 157497,
+      "validation": {
+        "loss": 1.4960621999729689,
+        "prediction_mse": 0.0013533333707224041,
         "windows": 19576
       },
       "device": "cuda",
