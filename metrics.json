@@ -1,0 +1,90 @@
+{
+  "run_id": "5999d98061bdeb36-s1000-890930e8",
+  "config": {
+    "version": 2,
+    "dataset": "5999d98061bdeb36",
+    "history": 3,
+    "image_size": 112,
+    "camera": "obs/pixels",
+    "action_dim": 7,
+    "action_mean": [
+      0.059500616043806076,
+      -0.06733518838882446,
+      -0.009975125081837177,
+      -0.1165846511721611,
+      0.085605688393116,
+      -0.06846218556165695,
+      0.0404805950820446
+    ],
+    "action_std": [
+      0.6458635330200195,
+      0.585947573184967,
+      0.5484259128570557,
+      0.3983984887599945,
+      0.346623033285141,
+      0.28288668394088745,
+      0.9991803169250488
+    ],
+    "pixel_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "pixel_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "sigreg_weight": 0.09,
+    "seed": 1000,
+    "episodes": {
+      "train": 600,
+      "val": 200,
+      "test": 200
+    },
+    "windows": {
+      "train": 142622,
+      "val": 46450,
+      "test": 47484
+    },
+    "scenes": {
+      "train": [
+        "door01",
+        "door02",
+        "door03",
+        "door04",
+        "door05",
+        "door06"
+      ],
+      "val": [
+        "door07",
+        "door08"
+      ],
+      "test": [
+        "door09",
+        "door10"
+      ]
+    }
+  },
+  "epoch": 1,
+  "best_epoch": 1,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.10086182689226594,
+      "windows": 142622,
+      "validation": {
+        "loss": 1.4744381374024473,
+        "prediction_mse": 0.0031691027296239867,
+        "windows": 46450
+      },
+      "device": "cuda",
+      "batch": 16,
+      "resources": {
+        "process_peak_rss_gib": 2.1061325073242188,
+        "pytorch_peak_reserved_gib": 1.013671875
+      }
+    }
+  ],
+  "test": null
+}
