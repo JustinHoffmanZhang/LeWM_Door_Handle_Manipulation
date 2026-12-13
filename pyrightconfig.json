@@ -1,5 +1,5 @@
 {
-  "include": ["mujoco_gripper_demo", "lewm"],
+  "include": ["door_task", "lewm"],
   "exclude": ["**/__pycache__", ".venv", ".python", ".cache"],
   "venvPath": ".",
   "venv": ".venv",

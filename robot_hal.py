@@ -1,0 +1,507 @@
+"""Door-task adapters and application-level checks for normalized OSC actions."""
+
+import time
+from abc import ABC, abstractmethod
+from collections import deque
+from dataclasses import dataclass
+from threading import Lock
+
+import numpy as np
+
+
+_EEF_POSITION = slice(14, 17)
+_TRANSLATION_METERS = 0.05
+_CAMERA_KEYS = ("pixels", "pixels_wrist", "depth_m", "depth_m_wrist")
+
+
+@dataclass
+class SafetyConfig:
+    """Workspace, action, wrench, and timing limits for the door task."""
+
+    eef_min_xyz: tuple[float, float, float] = (-0.65, -0.65, 0.78)
+    eef_max_xyz: tuple[float, float, float] = (0.35, 0.45, 1.45)
+    max_trans_norm: float = 1.0
+    max_rot_norm: float = 1.0
+    max_action_delta: float = 0.65
+    max_force_n: float = 45.0
+    max_torque_nm: float = 12.0
+    deadline_ms: float = 50.0
+    tare_wrench: bool = False
+
+    def __post_init__(self):
+        low = np.asarray(self.eef_min_xyz, dtype=np.float32)
+        high = np.asarray(self.eef_max_xyz, dtype=np.float32)
+        if (low.shape != (3,) or high.shape != (3,) or not np.isfinite(low).all()
+                or not np.isfinite(high).all() or not np.all(low < high)):
+            raise ValueError("EEF bounds must be finite XYZ triples with min below max")
+        for name in ("max_trans_norm", "max_rot_norm", "max_action_delta",
+                     "max_force_n", "max_torque_nm", "deadline_ms"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+            setattr(self, name, value)
+        if not isinstance(self.tare_wrench, (bool, np.bool_)):
+            raise ValueError("tare_wrench must be a boolean")
+
+
+class SafetyGuard:
+    """Tracks the latest robot state and limits commands between resets."""
+
+    def __init__(self, config: SafetyConfig | None = None):
+        self.config = config if config is not None else SafetyConfig()
+        self.reset()
+
+    @staticmethod
+    def _eef_position(obs):
+        proprio = np.asarray(obs["proprio"])
+        if proprio.shape == (9,):
+            return proprio[:3].astype(np.float32)
+        if proprio.ndim and proprio.shape[-1] >= _EEF_POSITION.stop:
+            return proprio[..., _EEF_POSITION].astype(np.float32)
+        return np.empty(0, dtype=np.float32)
+
+    def reset(self, initial_obs: dict | None = None):
+        obs = initial_obs if initial_obs is not None else {}
+        self.initial_eef_pos = self._eef_position(obs) if "proprio" in obs else None
+        self.eef_pos = None if self.initial_eef_pos is None else self.initial_eef_pos.copy()
+        self.wrench_bias = np.zeros(6, dtype=np.float32)
+        if self.config.tare_wrench and "wrist_wrench" in obs:
+            self.wrench_bias = np.asarray(obs["wrist_wrench"], dtype=np.float32).copy()
+            if self.wrench_bias.shape != (6,):
+                raise ValueError("wrist_wrench must have shape (6,)")
+        self.last_action = None
+        self.last_gripper = -1.0
+        self.overruns = 0
+        self.clamped_steps = 0
+        self.force_trips = 0
+        self.workspace_trips = 0
+        self.plan_ms_history = []
+
+    def _wrench_reason(self, wrench):
+        if wrench.shape != (6,):
+            return "invalid_wrist_wrench_shape"
+        if not np.isfinite(wrench).all():
+            return "non_finite_wrist_wrench"
+        if np.linalg.norm(wrench[:3]) > self.config.max_force_n:
+            return "force_limit"
+        if np.linalg.norm(wrench[3:]) > self.config.max_torque_nm:
+            return "torque_limit"
+        return None
+
+    def _workspace_reason(self):
+        if self.eef_pos is None:
+            return None
+        if self.eef_pos.shape != (3,):
+            return "invalid_eef_position_shape"
+        if not np.isfinite(self.eef_pos).all():
+            return "non_finite_eef_position"
+        low = np.asarray(self.config.eef_min_xyz, dtype=np.float32)
+        high = np.asarray(self.config.eef_max_xyz, dtype=np.float32)
+        if np.any(self.eef_pos < low) or np.any(self.eef_pos > high):
+            return "workspace_limit"
+        return None
+
+    def process_observation(self, obs: dict) -> tuple[dict, bool, str | None]:
+        processed = dict(obs)
+        wrench_reason = None
+        if "wrist_wrench" in obs:
+            wrench = np.asarray(obs["wrist_wrench"], dtype=(
+                np.float32 if self.config.tare_wrench else np.float64
+            ))
+            if self.config.tare_wrench:
+                if wrench.shape == (6,):
+                    with np.errstate(invalid="ignore", over="ignore"):
+                        wrench = (wrench - self.wrench_bias).astype(np.float32)
+                processed["wrist_wrench"] = wrench
+            wrench_reason = self._wrench_reason(wrench.astype(np.float64, copy=False))
+            self.force_trips += int(wrench_reason is not None)
+
+        if "proprio" in processed:
+            self.eef_pos = self._eef_position(processed)
+        workspace_reason = self._workspace_reason()
+        self.workspace_trips += int(workspace_reason is not None)
+        reason = wrench_reason or workspace_reason
+        if wrench_reason is not None and workspace_reason is not None:
+            reason = f"{wrench_reason}+{workspace_reason}"
+        return processed, reason is not None, reason
+
+    def _limit_motion(self, action, eef_pos):
+        if eef_pos is not None:
+            if eef_pos.shape != (3,) or not np.isfinite(eef_pos).all():
+                action[:3] = 0.0
+            else:
+                low = np.asarray(self.config.eef_min_xyz, dtype=np.float32)
+                high = np.asarray(self.config.eef_max_xyz, dtype=np.float32)
+                for axis, pos in enumerate(eef_pos):
+                    if pos <= low[axis]:
+                        push = min(1.0, (float(low[axis]) - float(pos)) / _TRANSLATION_METERS)
+                        action[axis] = max(action[axis], push)
+                    elif pos >= high[axis]:
+                        push = -min(1.0, (float(pos) - float(high[axis])) / _TRANSLATION_METERS)
+                        action[axis] = min(action[axis], push)
+
+        for group, limit in ((action[:3], self.config.max_trans_norm),
+                             (action[3:6], self.config.max_rot_norm)):
+            norm = np.linalg.norm(group)
+            if norm > limit:
+                group *= limit / norm
+
+    def filter_action(self, action_7d, current_obs: dict | None = None) -> np.ndarray:
+        """Apply workspace and norm limits before and after the slew limit."""
+        error = "Expected a finite real action of shape (7,)"
+        raw = np.asarray(action_7d)
+        if raw.shape != (7,) or np.iscomplexobj(raw):
+            raise ValueError(error)
+        try:
+            raw = raw.astype(np.float64, copy=False)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(error) from exc
+        if not np.isfinite(raw).all():
+            raise ValueError(error)
+        safe = np.clip(raw, -1.0, 1.0)
+        eef_pos = self.eef_pos
+        if current_obs is not None and "proprio" in current_obs:
+            eef_pos = self._eef_position(current_obs)
+        self._limit_motion(safe, eef_pos)
+        if self.last_action is not None:
+            previous = self.last_action[:6].astype(np.float64)
+            delta = self.config.max_action_delta
+            safe[:6] = np.clip(safe[:6], previous - delta, previous + delta)
+            # Workspace direction and motion norms take priority over slew.
+            self._limit_motion(safe, eef_pos)
+        safe = safe.astype(np.float32)
+        self.clamped_steps += int(not np.allclose(safe, raw, atol=1e-6))
+        self.last_action = safe.copy()
+        self.last_gripper = float(safe[6])
+        return safe
+
+    def safe_hold_action(self) -> np.ndarray:
+        """Request zero Cartesian delta while preserving the gripper command."""
+        return np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, self.last_gripper], dtype=np.float32)
+
+    def record_plan_time(self, elapsed_ms: float):
+        elapsed_ms = float(elapsed_ms)
+        self.plan_ms_history.append(elapsed_ms)
+        self.overruns += int(elapsed_ms > self.config.deadline_ms)
+
+    def summary(self) -> dict:
+        history = self.plan_ms_history
+        return {
+            "mean_plan_ms": float(np.mean(history)) if history else 0.0,
+            "p95_plan_ms": float(np.percentile(history, 95)) if history else 0.0,
+            "max_plan_ms": float(max(history)) if history else 0.0,
+            "overruns": self.overruns,
+            "clamped_steps": self.clamped_steps,
+            "force_trips": self.force_trips,
+            "workspace_trips": self.workspace_trips,
+        }
+
+
+def _validate_skew(max_skew_s):
+    if not np.isfinite(max_skew_s) or max_skew_s < 0:
+        raise ValueError("max_skew_s must be finite and nonnegative")
+
+
+class TimestampedSensorBuffer:
+    """Bounded callback buffers with timestamps in a shared clock domain.
+
+    The buffer copies incoming arrays so callbacks can reuse their storage.
+    Missing wrench, fingerpad, and IMU readings are represented by zero vectors.
+    """
+
+    def __init__(self, maxlen: int = 64):
+        if maxlen < 1:
+            raise ValueError("maxlen must be positive")
+        self._fixed = deque(maxlen=maxlen)
+        self._wrist = deque(maxlen=maxlen)
+        self._robot = deque(maxlen=maxlen)
+        self._lock = Lock()
+
+    @staticmethod
+    def _timestamp(timestamp_s):
+        timestamp_s = float(timestamp_s)
+        if not np.isfinite(timestamp_s):
+            raise ValueError("timestamp_s must be finite")
+        return timestamp_s
+
+    def _push_camera(self, stream, timestamp_s, image_uint8, depth_m):
+        timestamp_s = self._timestamp(timestamp_s)
+        image = np.array(image_uint8, dtype=np.uint8, copy=True, order="C")
+        depth = None if depth_m is None else np.array(depth_m, dtype=np.float32, copy=True, order="C")
+        with self._lock:
+            stream.append((timestamp_s, image, depth))
+
+    def push_fixed_rgb(self, timestamp_s: float, image_uint8: np.ndarray, depth_m: np.ndarray | None = None):
+        self._push_camera(self._fixed, timestamp_s, image_uint8, depth_m)
+
+    def push_wrist_rgb(self, timestamp_s: float, image_uint8: np.ndarray, depth_m: np.ndarray | None = None):
+        self._push_camera(self._wrist, timestamp_s, image_uint8, depth_m)
+
+    def push_robot_state(self, timestamp_s: float, proprio_23d, wrist_wrench_6d=None,
+                         fingerpad_force_2d=None, wrist_imu_6d=None):
+        """Store full 23-D or compact 9-D proprioception with the robot state."""
+        state = {"time_s": self._timestamp(timestamp_s)}
+        proprio = np.array(proprio_23d, dtype=np.float32, copy=True)
+        if proprio.shape not in ((23,), (9,)):
+            raise ValueError("proprio must have shape (23,) or (9,)")
+        state["proprio"] = proprio
+        for key, values, length in (
+            ("wrist_wrench", wrist_wrench_6d, 6),
+            ("fingerpad_normal_force", fingerpad_force_2d, 2),
+            ("wrist_imu", wrist_imu_6d, 6),
+        ):
+            if values is None:
+                values = np.zeros(length, dtype=np.float32)
+            else:
+                values = np.array(values, dtype=np.float32, copy=True)
+            if values.shape != (length,):
+                raise ValueError(f"{key} must have shape ({length},)")
+            state[key] = values
+        with self._lock:
+            self._robot.append(state)
+
+    def latest_aligned(self, max_skew_s: float = 0.08) -> dict:
+        """Pair the newest robot state with the closest frame from each camera."""
+        _validate_skew(max_skew_s)
+        with self._lock:
+            if not self._robot or not self._fixed or not self._wrist:
+                raise TimeoutError("Robot state and both RGB streams must have data")
+            state = max(reversed(self._robot), key=lambda entry: entry["time_s"])
+            state_ts = state["time_s"]
+            fixed = min(reversed(self._fixed), key=lambda frame: abs(frame[0] - state_ts))
+            wrist = min(reversed(self._wrist), key=lambda frame: abs(frame[0] - state_ts))
+
+        sample = {key: value.copy() if isinstance(value, np.ndarray) else value
+                  for key, value in state.items()}
+        for frame, suffix, camera in ((fixed, "", "fixed"), (wrist, "_wrist", "wrist")):
+            timestamp_s, image, depth = frame
+            if abs(timestamp_s - state_ts) > max_skew_s:
+                raise ValueError(f"{camera} RGB timestamp exceeds max_skew_s")
+            sample["pixels" + suffix] = image.copy()
+            if depth is not None:
+                sample["depth_m" + suffix] = depth.copy()
+        return sample
+
+
+def _make_guard(safety):
+    return safety if isinstance(safety, SafetyGuard) else SafetyGuard(safety)
+
+
+def _safety_status(guard, tripped, reason):
+    return {"tripped": tripped, "reason": reason, "summary": guard.summary()}
+
+
+class DoorRobotAdapter(ABC):
+    """Reset, step, and close interface shared by simulation and hardware."""
+
+    @abstractmethod
+    def reset(self) -> dict:
+        """Initialize the episode and return its first observation."""
+
+    @abstractmethod
+    def step(self, action_7d) -> tuple[dict, bool, dict]:
+        """Execute one command and return the observation, done flag, and status."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release resources owned by the adapter."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+
+class SimDoorAdapter(DoorRobotAdapter):
+    """Expose the deployment observation and safety interface in MuJoCo."""
+
+    def __init__(self, env=None, safety: SafetyConfig | SafetyGuard | None = None,
+                 abort_on_trip: bool = True, camera_lag_steps: int = 0, **env_kwargs):
+        if not isinstance(camera_lag_steps, (int, np.integer)) or camera_lag_steps < 0:
+            raise ValueError("camera_lag_steps must be a nonnegative integer")
+
+        from door_task import make_env
+        from door_task.sensors import training_observation
+
+        if env is None:
+            env_kwargs.setdefault("camera_obs", True)
+            env_kwargs.setdefault("training_sensors", True)
+            env = make_env(**env_kwargs)
+        self.env = env
+        self.guard = _make_guard(safety)
+        self.abort_on_trip = abort_on_trip
+        self.camera_lag_steps = camera_lag_steps
+        self._training_observation = training_observation
+        self._camera_frames = deque()
+        self._reset_done = False
+
+    @staticmethod
+    def _capture_frames(obs):
+        return {key: obs[key].copy() for key in _CAMERA_KEYS if key in obs}
+
+    def reset(self) -> dict:
+        self._reset_done = False
+        obs = self._training_observation(self.env.reset())
+        self._camera_frames.clear()
+        self._camera_frames.extend(self._capture_frames(obs) for _ in range(self.camera_lag_steps))
+        self.guard.reset(obs)
+        processed, _, _ = self.guard.process_observation(obs)
+        self._reset_done = True
+        return processed
+
+    def step(self, action_7d) -> tuple[dict, bool, dict]:
+        if not self._reset_done:
+            raise RuntimeError("Reset the environment before stepping")
+        safe = self.guard.filter_action(action_7d)
+        raw_obs, _, done, info = self.env.step(safe)
+        obs = self._training_observation(raw_obs)
+        if self.camera_lag_steps:
+            self._camera_frames.append(self._capture_frames(obs))
+            delayed = self._camera_frames.popleft()
+            for key in _CAMERA_KEYS:
+                obs.pop(key, None)
+            obs.update(delayed)
+        processed, tripped, reason = self.guard.process_observation(obs)
+        status = dict(info)
+        status["safety"] = _safety_status(self.guard, tripped, reason)
+        status["executed_action"] = safe
+        return processed, bool(done or (tripped and self.abort_on_trip)), status
+
+    def close(self) -> None:
+        self.env.close()
+
+
+class RealRobotAdapter(DoorRobotAdapter):
+    """Pace policy-driven OSC commands and monitor asynchronously sampled state.
+
+    Call reset before stepping. The time between handing an observation to the
+    caller and its next step call is recorded as planning latency. Safety trips
+    with abort enabled hold position until the next reset.
+    """
+
+    def __init__(self, sensor_buffer: TimestampedSensorBuffer,
+                 safety: SafetyConfig | SafetyGuard | None = None, control_hz: float = 20.0,
+                 max_skew_s: float = 0.08, abort_on_trip: bool = True):
+        if not np.isfinite(control_hz) or control_hz <= 0:
+            raise ValueError("control_hz must be finite and positive")
+        _validate_skew(max_skew_s)
+        self.sensor_buffer = sensor_buffer
+        self.guard = _make_guard(safety)
+        self.control_hz = float(control_hz)
+        self.max_skew_s = float(max_skew_s)
+        self.abort_on_trip = abort_on_trip
+        self._period_s = 1.0 / self.control_hz
+        self._cycle_started_s = None
+        self._plan_started_s = None
+        self._abort_reason = None
+        self._last_raw_observation = None
+        self._last_processed_wrench = None
+        self._last_observation_reason = None
+
+    def _dispatch(self, action):
+        self._send_osc_delta(action.copy())
+
+    def _read_observation(self):
+        try:
+            return self.sensor_buffer.latest_aligned(self.max_skew_s)
+        except (TimeoutError, ValueError):
+            self._plan_started_s = None
+            self._dispatch(self.guard.safe_hold_action())
+            raise
+
+    def _process_new_observation(self, obs):
+        last = self._last_raw_observation
+        if last is not None and obs["time_s"] == last["time_s"] and all(
+            np.array_equal(obs[key], last[key], equal_nan=True)
+            for key in ("wrist_wrench", "proprio")
+        ):
+            processed = dict(obs, wrist_wrench=self._last_processed_wrench.copy())
+            return processed, self._last_observation_reason
+
+        processed, _, reason = self.guard.process_observation(obs)
+        self._last_raw_observation = {
+            "time_s": obs["time_s"],
+            "wrist_wrench": obs["wrist_wrench"].copy(),
+            "proprio": obs["proprio"].copy(),
+        }
+        self._last_processed_wrench = processed["wrist_wrench"].copy()
+        self._last_observation_reason = reason
+        return processed, reason
+
+    def reset(self) -> dict:
+        self._plan_started_s = None
+        self._last_raw_observation = None
+        self._move_to_home()
+        self.guard.reset()
+        obs = self._read_observation()
+        self.guard.reset(obs)
+        processed, reason = self._process_new_observation(obs)
+        self._abort_reason = reason if self.abort_on_trip else None
+        if self._abort_reason is not None:
+            self._dispatch(self.guard.safe_hold_action())
+        self._cycle_started_s = self._plan_started_s = time.monotonic()
+        return processed
+
+    def step(self, action_7d) -> tuple[dict, bool, dict]:
+        if self._plan_started_s is None:
+            raise RuntimeError("Reset the robot before stepping")
+        entered_s = time.monotonic()
+        self.guard.record_plan_time((entered_s - self._plan_started_s) * 1000.0)
+
+        pre_obs = self._read_observation()
+        processed, pre_reason = self._process_new_observation(pre_obs)
+        reason = self._abort_reason or pre_reason
+        holding = self._abort_reason is not None or (reason is not None and self.abort_on_trip)
+        if holding:
+            executed = self.guard.safe_hold_action()
+        else:
+            executed = self.guard.filter_action(action_7d, current_obs=processed)
+        self._dispatch(executed)
+
+        remaining_s = self._cycle_started_s + self._period_s - time.monotonic()
+        if remaining_s > 0:
+            time.sleep(remaining_s)
+
+        post_obs = self._read_observation()
+        processed, post_reason = self._process_new_observation(post_obs)
+        reason = reason or post_reason
+        if holding or (reason is not None and self.abort_on_trip):
+            self._abort_reason = reason
+            if not holding:
+                executed = self.guard.safe_hold_action()
+                self._dispatch(executed)
+
+        status = {"safety": _safety_status(self.guard, reason is not None, reason),
+                  "executed_action": executed}
+        self._cycle_started_s = self._plan_started_s = time.monotonic()
+        return processed, self._abort_reason is not None, status
+
+    def close(self) -> None:
+        self._plan_started_s = None
+        self._disconnect()
+
+    @abstractmethod
+    def _move_to_home(self) -> None:
+        """Move to the configured home pose and set the gripper to open.
+
+        Return after motion settles and the sensor buffer has received an
+        aligned sample from home. Wrench taring uses that sample.
+        """
+
+    @abstractmethod
+    def _send_osc_delta(self, safe_action_7d: np.ndarray) -> None:
+        """Send one normalized world-frame operational-space control command.
+
+        The order is [dx, dy, dz, axis_angle_rx, axis_angle_ry, axis_angle_rz,
+        gripper]. Multiply the translation vector by 0.05 m per unit in the
+        world frame. Multiply the rotation vector by 0.5 rad per unit and
+        apply it as a world-frame axis-angle delta. Its direction is the
+        rotation axis and its norm gives the angle in radians. The gripper
+        command is -1.0 for open and +1.0 for close. Six zero motion components
+        request a Cartesian hold, with the supplied gripper command retained.
+        """
+
+    @abstractmethod
+    def _disconnect(self) -> None:
+        """Stop hardware command streaming and release the SDK or ROS resources."""

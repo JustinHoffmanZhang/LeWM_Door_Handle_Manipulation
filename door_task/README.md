@@ -25,41 +25,22 @@
 
 ## 启动
 
-在外层工作区 `~/projects/LeWM_Door_Handle`：
-
-```bash
-./LeWM_Door_Handle_Manipulation/run_door.sh
-```
-
-启动脚本位于内层项目目录，自动使用同目录中的 `.venv/bin/python`，并为本次命令清空 ROS 的 `PYTHONPATH`。
-无需在 `.venv/` 或 `.venv/bin/` 中放置业务脚本。
-
-无窗口检查与相机预览：
-
-```bash
-./LeWM_Door_Handle_Manipulation/run_door.sh --headless --steps 200
-MUJOCO_GL=egl ./LeWM_Door_Handle_Manipulation/run_door.sh --headless --camera --steps 20
-```
-
-若单独使用内层项目，在 `LeWM_Door_Handle_Manipulation` 目录运行：
-
-```bash
-PYTHONPATH= .venv/bin/python door_demo.py
-PYTHONPATH= .venv/bin/python -m door_task.check
-```
-
-相机离屏渲染需要可用的 OpenGL 后端；本机已验证 `MUJOCO_GL=egl`。不启用 `--camera` 的无窗口运行不需要图形显示服务。
-打开交互窗口需要在有桌面显示权限的终端运行；若报 `X11: Failed to open display`，可先用 `--headless` 检查物理环境。
-依赖沿用项目已有环境，版本固定文件位于 `mujoco_gripper_demo/requirements.txt`。
-
-## 脚本开门
-
-在内层项目目录运行。默认无窗口，达到环境的成功条件就结束，超过 400 个控制步则报告失败。
+从项目根目录 `LeWM_Door_Handle_Manipulation/` 运行。依赖版本见 [项目 requirements.txt](../requirements.txt)。
 
 ```bash
 PYTHONPATH= .venv/bin/python -m door_task.scripted_policy
+PYTHONPATH= .venv/bin/python -m door_task.check
+```
+
+`PYTHONPATH=` 为本次命令清空 ROS 等环境提供的包搜索路径。采集 RGB 图像时可用 `MUJOCO_GL=egl` 启用离屏渲染。
+
+## 脚本开门
+
+脚本在无窗口模式运行，达到环境的成功条件就结束，400 个控制步内未达到则报告失败。
+
+```bash
 PYTHONPATH= .venv/bin/python -m door_task.scripted_policy --randomize --seed 100 --episodes 50 --report outputs/scripted/randomized.json
-MUJOCO_GL=egl PYTHONPATH= .venv/bin/python -m door_task.scripted_policy --gif outputs/downpress/demo.gif
+MUJOCO_GL=egl PYTHONPATH= .venv/bin/python -m door_task.scripted_policy --gif outputs/scripted/opening_preview.gif
 ```
 
 每个回合使用 `--seed` 加回合序号作为种子。报告记录初始把手位置、各阶段起始步、最终角度和成功标记。任一回合超时，命令返回非零退出码。GIF 记录首个回合。
@@ -80,38 +61,6 @@ while True:
     obs = next_obs
     if done or info["success"]:
         break
-```
-
-## 键盘操作
-
-交互窗口使用项目自己的 GLFW 输入处理和 MuJoCo 渲染接口。原生 `simulate` UI 未加载，字母键和空格只执行下表中的任务动作，不会同时切换渲染、暂停或触发原生重置。
-先点击窗口获得焦点。按住移动键连续移动，松开停止发送位姿增量；短按移动一次。窗口失去焦点时清除移动按键状态。
-每控制步发送 0.005 m 平移或 0.05 rad 旋转的目标增量，实际运动取决于控制器跟踪和接触约束。
-坐标轴为**世界坐标系**，不是屏幕方向。
-
-| 按键 | 操作 |
-| --- | --- |
-| W / S | 沿世界 X 正 / 负方向移动 |
-| A / D | 沿世界 Y 正 / 负方向移动 |
-| Q / E | 沿世界 Z 正 / 负方向移动 |
-| I / K | 绕世界 X 正 / 负方向旋转 |
-| J / L | 绕世界 Y 正 / 负方向旋转 |
-| U / O | 绕世界 Z 正 / 负方向旋转 |
-| 空格 | 切换夹爪张开 / 闭合，长按不会反复切换 |
-| R | 重置整个回合，包括物理状态、控制器和事件历史 |
-| Esc / 关闭窗口 | 保存已有记录并退出 |
-| 鼠标左键拖动 | 旋转视角 |
-| 鼠标右键拖动 | 平移视角 |
-| 鼠标滚轮 / 中键拖动 | 缩放视角 |
-
-默认每个回合结束后保持窗口，按 R 开始下一回合。`--auto-close` 可在回合结束时自动关闭。
-没有移动输入时保持末端目标；夹爪保持当前开合指令，初始为张开。环境不会自行执行抓握开门。
-窗口直接显示键位和状态提示。重置任务使用 R；Ctrl / Alt / Super 组合快捷键不会发送机械臂动作。
-
-在内层项目目录可运行无窗口键盘回归检查：
-
-```bash
-PYTHONPATH= .venv/bin/python -m unittest door_task.test_viewer
 ```
 
 ## 策略接口
@@ -144,9 +93,9 @@ finally:
 `info["task_state"]` 提供同一组数据的命名字典及仿真时间。角度单位为 rad，角速度为 rad/s，法向力为 N。
 
 默认图像遵循 robosuite 的 OpenGL 行方向；需要通常的上到下图像时使用 `image[::-1].copy()`，或统一设置 robosuite 的图像约定。
-预览 PNG 已自动做方向转换。物体真值和接触状态是调试 / 评估信息，视觉 LeWM 实验应显式选择图像与机器人自身状态作为模型输入，避免把评估标签混入输入。
+脚本策略导出的 GIF 已做方向转换。物体真值和接触状态可用于调试和评估。视觉 LeWM 实验应显式选择图像与机器人自身状态作为模型输入，避免把评估标签混入输入。
 
-设置 `make_env(randomize_placement=True, seed=...)` 或使用 `--randomize --seed 3`，可在每次重置时对门的位置、朝向做小范围随机化。
+设置 `make_env(randomize_placement=True, seed=...)` 或为脚本策略传入 `--randomize --seed 3`，可在每次重置时对门的位置、朝向做小范围随机化。
 相同种子对应相同随机序列；默认关闭随机化，便于先调试操作策略。
 
 ## 训练传感器
@@ -208,22 +157,18 @@ LeWM 纯视觉基线可先使用 `pixels` 和对应的七维动作。融合腕�
 
 ## 输出与验证
 
-默认结果保存到 `outputs/door_task/`，重复运行覆盖同名文件，可用 `--output-dir` 指定独立实验目录。
-
-| 文件 | 内容 |
-| --- | --- |
-| `state_trace.csv` | 每个控制步的动作、执行后状态、奖励和阶段事件，包含回合编号 |
-| `contact_events.jsonl` | 物理步级接触事件，包含回合编号、控制步编号和事件时间 |
-| `summary.json` | 版本、频率、种子、运行状态、成功标记及最终状态 |
-| `preview.png` | 使用 `--camera` 时保存的初始 RGB 图像 |
-| `validation.json` | 运行 `python -m door_task.check` 后生成的检查报告 |
-
-状态 CSV 和预览图用于环境检查，尚不是包含完整 `(obs_t, action_t, obs_t+1)` 图像序列的训练数据集。
-采集训练数据时，可逐步调用脚本策略，在执行每个动作前后保存对齐的图像与事件标签。
+`python -m door_task.check` 将检查报告写到 `outputs/door_task/validation.json`，重复运行会更新该文件。脚本策略通过 `--report` 输出回合汇总，通过 `--gif` 输出首回合的相机画面。
+采集训练数据时，可逐步调用脚本策略，保存对齐的 `(obs_t, action_t, obs_t+1)` 和事件标签。
 
 检查程序验证：完整场景稳定步进、固定初始状态可重现、末端沿世界 X 方向移动、夹爪闭合、非法动作拒绝、成功保持时间及重置、物理步接触事件和法向力。
 它还直接加载同一份门 MJCF，对隔离的门机构施加诊断力矩，比较未压、上抬、浅压和充分下压后的门角，并验证松手回位、斜舌退让以及关门后重新入扣。
-隔离机构检查使用诊断力矩；完整环境中的成功保持时间由 Panda 的实际动作验证。这些检查不代表机械臂已经学会或通过脚本完成开门，不可作为操作示范数据。
+隔离机构检查使用诊断力矩。完整环境中的成功保持时间通过 Panda 执行脚本策略验证。
+
+开门策略的回归测试覆盖固定门位、随机偏移门位和回合提前截断。
+
+```bash
+PYTHONPATH= .venv/bin/python -m unittest door_task.test_scripted_policy
+```
 
 实现参考：[robosuite 自定义环境](https://robosuite.ai/docs/tutorials/add_environment.html)、[MuJoCo 接触模型](https://mujoco.readthedocs.io/en/3.3.0/computation/index.html#collision-detection)。
 

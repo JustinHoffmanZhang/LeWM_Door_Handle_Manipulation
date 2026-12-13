@@ -1,41 +1,135 @@
-"""Receding-horizon CEM control for the simulated Panda lever door."""
+"""Receding-horizon iCEM control for the simulated Panda lever door."""
 import argparse
+import contextlib
 import json
+import os
+import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import h5py
 import numpy as np
 import torch
 from torch.nn import functional as F
-from gymnasium.spaces import Box
-from stable_worldmodel.solver import CEMSolver
 
+from door_lewm import HISTORY, build_robot_state, resize_fixed_crop, resize_wrist
+from door_planner import make_door_planner
 from door_scenes import SCENES
-from door_v1 import DATA, HORIZON, records
-from door_v1_train import HISTORY, build_model, dataset_id
+from door_v1 import DATA, HORIZON, MULTI_DATA, SCENE_DATA, records
+from door_v1_train import build_model, dataset_id
+from robot_hal import SafetyConfig, SimDoorAdapter
+
+
+def _inference_autocast(device):
+    if torch.device(device).type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 class DoorCost:
     """Score bounded OSC actions with the frozen, action-conditioned predictor."""
 
-    def __init__(self, model, config, device):
+    def __init__(self, model, config, device, prior_weight=1.2, proposal_std=0.04, idm_weight=0.5):
         self.model = model
         self.device = device
+        self.v3 = config.get("version", 2) >= 3
+        self.modality = config.get("modality", "full")
+        self.task_dim = config.get("task_dim", 192)
+        self.prior_weight = prior_weight
+        self.proposal_std = proposal_std
+        self.idm_weight = idm_weight
         self.size = config["image_size"]
         self.rgb_mean = torch.tensor(config["pixel_mean"], device=device)[:, None, None]
         self.rgb_std = torch.tensor(config["pixel_std"], device=device)[:, None, None]
         self.mean = torch.tensor(config["action_mean"], device=device)
         self.std = torch.tensor(config["action_std"], device=device)
+        if self.v3:
+            self.state_mean = torch.tensor(config["state_mean"], device=device)
+            self.state_std = torch.tensor(config["state_std"], device=device)
+
+    def _normalize_rgb(self, rgb):
+        return (rgb.to(self.device) - self.rgb_mean) / self.rgb_std
+
+    def _normalize_state(self, proprio, pad_force=None, wrist_wrench=None):
+        state = build_robot_state(proprio, pad_force, wrist_wrench, modality=self.modality).to(self.device)
+        return (state - self.state_mean) / self.state_std
 
     def encode(self, images):
-        rgb = torch.as_tensor(images, device=self.device).permute(0, 3, 1, 2).float() / 255
-        rgb = F.interpolate(rgb, size=(self.size, self.size), mode="bilinear",
-                            align_corners=False, antialias=True)
-        rgb = (rgb - self.rgb_mean) / self.rgb_std
-        return self.model.encode({"pixels": rgb[:, None]})["emb"][:, 0]
+        with torch.inference_mode(), _inference_autocast(self.device):
+            rgb = torch.as_tensor(images, device=self.device).permute(0, 3, 1, 2).float() / 255
+            rgb = F.interpolate(rgb, size=(self.size, self.size), mode="bilinear",
+                                align_corners=False, antialias=True)
+            rgb = self._normalize_rgb(rgb)
+            return self.model.encode({"pixels": rgb[:, None]})["emb"][:, 0].float()
 
-    def get_cost(self, info, candidates):
+    def encode_observations(self, pixels, pixels_wrist, proprio, pad_force=None, wrist_wrench=None, init_obs=None):
+        """Encode a frame or trajectory relative to its initial observation."""
+        with torch.inference_mode(), _inference_autocast(self.device):
+            if pixels.ndim == 3:
+                pixels, pixels_wrist = pixels[None], pixels_wrist[None]
+                proprio = proprio[None]
+                pad_force = pad_force[None] if pad_force is not None else None
+                wrist_wrench = wrist_wrench[None] if wrist_wrench is not None else None
+
+            embeddings = []
+            for start in range(0, len(pixels), 16):
+                frames = slice(start, start + 16)
+                crop = self._normalize_rgb(resize_fixed_crop(pixels[frames]))
+                wrist = self._normalize_rgb(resize_wrist(pixels_wrist[frames]))
+                state = self._normalize_state(proprio[frames],
+                                              pad_force[frames] if pad_force is not None else None,
+                                              wrist_wrench[frames] if wrist_wrench is not None else None)
+                if init_obs is None:
+                    init_obs = dict(crop0=crop[:1], norm_state0=state[:1])
+                z = self.model.encode_multimodal(crop[None], init_obs["crop0"], wrist[None],
+                                                 state[None], init_obs["norm_state0"])
+                embeddings.append(z[0].float())
+            return torch.cat(embeddings)
+
+    def make_init_context(self, sample0):
+        crop0 = self._normalize_rgb(resize_fixed_crop(sample0["pixels"][None]))
+        state0 = self._normalize_state(sample0["proprio"], sample0.get("fingerpad_normal_force"),
+                                       sample0.get("wrist_wrench"))[None]
+        return dict(crop0=crop0, norm_state0=state0)
+
+    def encode_step(self, sample, init_ctx):
+        if not self.v3:
+            return self.encode(sample["pixels"][None])
+        return self.encode_observations(sample["pixels"], sample["pixels_wrist"], sample["proprio"],
+                                        sample.get("fingerpad_normal_force"), sample.get("wrist_wrench"), init_ctx)
+
+    def get_action(self, info, horizon=1, prefix_actions=None):
+        """Propose pre-tanh actions after rolling through the unexecuted prefix."""
+        with torch.inference_mode(), _inference_autocast(self.device):
+            if not self.v3:
+                return torch.zeros(len(info["history"]), horizon, 7, dtype=torch.float32, device=self.device)
+
+            z = info["history"].to(self.device)
+            past = info["past"].to(self.device)
+            goals = info["targets"].to(self.device)
+            step_offset = 0
+            if prefix_actions is not None and prefix_actions.shape[1] > 0:
+                step_offset = prefix_actions.shape[1]
+                controls = torch.cat((past, prefix_actions.to(self.device).tanh()), dim=1)
+                act_emb = self.model.action_encoder((controls - self.mean) / self.std)
+                for t in range(step_offset):
+                    pred = self.model.predict(z, act_emb[:, t:t + HISTORY])[:, -1:]
+                    z = torch.cat((z[:, 1:], pred), dim=1)
+                past = controls[:, -(HISTORY - 1):]
+
+            proposals = []
+            for s in range(horizon):
+                goal_idx = min(step_offset + s + 2, goals.shape[1] - 1)
+                u = self.model.propose_pre_tanh(z[:, -1], goals[:, goal_idx]).float().clamp(-2.5, 2.5)
+                proposals.append(u)
+                controls = torch.cat((past, u[:, None].tanh()), dim=1)
+                act_emb = self.model.action_encoder((controls - self.mean) / self.std)
+                pred = self.model.predict(z, act_emb[:, -HISTORY:])[:, -1:]
+                z = torch.cat((z[:, 1:], pred), dim=1)
+                past = controls[:, -(HISTORY - 1):]
+            return torch.stack(proposals, dim=1)
+
+    def predict_steps(self, info, candidates):
+        """Yield the next embeddings, flattened over batch and candidate."""
         batch, samples, horizon, dim = candidates.shape
         z = info["history"].flatten(0, 1)
         # Past controls connect the observed frames. Each candidate supplies
@@ -43,99 +137,289 @@ class DoorCost:
         controls = torch.cat((info["past"], candidates.tanh()), dim=2)
         controls = controls.reshape(batch * samples, -1, dim)
         embedded = self.model.action_encoder((controls - self.mean) / self.std)
-        goals = info["targets"].flatten(0, 1)
-        cost = z.new_zeros(len(z))
         for t in range(horizon):
             pred = self.model.predict(z, embedded[:, t:t + HISTORY])[:, -1:]
-            cost += (pred[:, 0] - goals[:, t]).square().mean(-1)
+            yield pred[:, 0]
             z = torch.cat((z[:, 1:], pred), dim=1)
-        return cost.reshape(batch, samples)
+
+    def get_cost(self, info, candidates):
+        with torch.inference_mode(), _inference_autocast(self.device):
+            goals = info["targets"].flatten(0, 1)
+            lat_cost = goals.new_zeros(len(goals))
+            if not self.v3:
+                for t, prediction in enumerate(self.predict_steps(info, candidates)):
+                    lat_cost += (prediction - goals[:, t]).square().mean(-1)
+                return lat_cost.reshape(candidates.shape[:2]).float()
+
+            horizon = candidates.shape[2]
+            actions = candidates.tanh()
+            z_prev = info["history"].flatten(0, 1)[:, -1]
+            if "anchor" in info:
+                goals = goals + 0.5 * (z_prev[:, :self.task_dim] - info["anchor"].flatten(0, 1))[:, None]
+            use_idm = self.idm_weight != 0
+            if use_idm:
+                candidates_flat_tanh = actions.flatten(0, 1)
+                idm_cost = goals.new_zeros(len(goals))
+            w_sum = 0.0
+            for t, prediction in enumerate(self.predict_steps(info, candidates)):
+                weight = 1.0 + 0.25 * t
+                lat_cost += weight * (prediction[:, :self.task_dim] - goals[:, t]).square().mean(-1)
+                w_sum += weight
+                if use_idm:
+                    inferred = self.model.idm_head(torch.cat((z_prev, prediction, prediction - z_prev), dim=-1))
+                    idm_cost += (inferred.tanh() - candidates_flat_tanh[:, t]).square().mean(-1)
+                    z_prev = prediction
+            cost = (lat_cost / max(w_sum, 1.0) + (
+                self.idm_weight * idm_cost / max(horizon, 1) if use_idm else 0.0
+            )).reshape(candidates.shape[:2])
+            if self.prior_weight > 0:
+                if "prior_tanh" in info:
+                    prior = info["prior_tanh"][:, 0]
+                else:
+                    base_info = {key: value[:, 0] for key, value in info.items()}
+                    prior = self.get_action(base_info, horizon=horizon, prefix_actions=None).tanh()
+                cost += self.prior_weight * (actions - prior[:, None]).square().mean(dim=(-1, -2))
+            if horizon > 1:
+                cost += 0.02 * (actions[:, :, 1:] - actions[:, :, :-1]).square().mean(dim=(-1, -2))
+            return cost.float()
+
+
+def select_target_window(z_curr_task, targets, cursor, horizon, stalled_steps=0):
+    """Match the current task embedding to the reference and select future targets."""
+    dists = (targets - z_curr_task).square().mean(dim=-1)
+    lo = 0 if stalled_steps >= 18 else max(0, cursor - 20)
+    hi = min(len(targets) - 1, cursor + 6)
+    idx = torch.arange(lo, hi + 1, device=targets.device)
+    hysteresis = 0.02 * ((cursor - idx).clamp_min(0).float() / 20.0) - 1e-3 * (idx - lo).float()
+    matched = int(idx[(dists[lo:hi + 1] + hysteresis).argmin()].item())
+
+    # Small latent differences during a stationary hold still allow progress.
+    next_k = min(len(targets) - 1, cursor + 1)
+    ref_delta = (targets[next_k] - targets[cursor]).square().mean()
+    if matched > cursor:
+        new_cursor = matched
+    elif ref_delta <= 0.02 and dists[next_k] <= dists[matched] + 0.02:
+        new_cursor = next_k
+    else:
+        new_cursor = matched
+    times = torch.arange(new_cursor + 1, new_cursor + 1 + horizon, device=targets.device)
+    return new_cursor, times.clamp_max(len(targets) - 1), float(dists[new_cursor].item())
+
+
+def advance_target_cursor(z_curr_task, targets, cursor, horizon, *, t_close=115, sample=None, state=None,
+                          use_tactile=True):
+    """Advance one reference frame at a time, with holds and retries around grasping."""
+    dists = (targets - z_curr_task).square().mean(dim=-1)
+    end = len(targets) - 1
+    next_k = min(end, cursor + 1)
+    if state is None:
+        state = {}
+    proprio = sample["proprio"] if sample is not None else ()
+    width_index = 7 if len(proprio) == 9 else 21
+    grip_width = float(proprio[width_index]) if sample is not None else 0.08
+    if use_tactile:
+        pad_force = sample["fingerpad_normal_force"] if sample is not None else np.zeros(2, dtype=np.float32)
+        pad_total = float(np.sum(pad_force))
+        both_pads = bool(pad_force[0] > 0.5 and pad_force[1] > 0.5)
+        wait_for_grasp = not both_pads and pad_total < 3.0
+        empty_grasp = grip_width < 0.014 and pad_total < 0.5
+    else:
+        grip_speed = float(proprio[width_index + 1]) if len(proprio) > width_index + 1 else 0.0
+        settled = abs(grip_speed) < 0.015
+        wait_for_grasp = not (0.015 <= grip_width <= 0.055 and settled)
+        empty_grasp = grip_width < 0.014 and settled
+    if cursor == t_close - 1 and dists[next_k] > dists[cursor] + 0.02 and state.get("align_wait", 0) < 15:
+        state["align_wait"] = state.get("align_wait", 0) + 1
+        new_cursor = cursor
+    elif cursor == min(end, t_close + 22) and wait_for_grasp and state.get("grasp_wait", 0) < 20:
+        state["grasp_wait"] = state.get("grasp_wait", 0) + 1
+        new_cursor = cursor
+    else:
+        new_cursor = next_k
+
+    reset = False
+    if sample is not None and new_cursor >= t_close + 15 and empty_grasp:
+        state["empty_closed"] = state.get("empty_closed", 0) + 1
+        if state["empty_closed"] >= 6 and state.get("retries", 0) < 2:
+            new_cursor = max(0, t_close - 55)
+            state["empty_closed"] = 0
+            state["align_wait"] = 0
+            state["grasp_wait"] = 0
+            state["retries"] = state.get("retries", 0) + 1
+            reset = True
+    else:
+        state["empty_closed"] = 0
+    times = torch.arange(new_cursor + 1, new_cursor + 1 + horizon, device=targets.device).clamp_max(end)
+    return new_cursor, times, reset
 
 
 @torch.inference_mode()
 def run(args, viewer=None):
     from door_task import make_env
-    from door_task.sensors import training_observation
 
     torch.set_num_threads(2)
-    device = torch.device(args.device)
+    device_name = args.device
+    if device_name == "auto":
+        device_name = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA 不可用，可使用 --device cpu。")
+    data_roots = (DATA, MULTI_DATA, SCENE_DATA)
+    reference_path = Path("episodes/ep_000000.h5")
+    data_root = next((root for root in data_roots if (root / reference_path).is_file()), DATA)
+    if args.reference is not None and args.reference.resolve().parent.parent in data_roots:
+        data_root = args.reference.resolve().parent.parent
+    elif args.checkpoint is not None:
+        data_root = next((root for root in data_roots if root / "full" in args.checkpoint.resolve().parents), data_root)
+    if args.reference is None:
+        args.reference = data_root / reference_path
     checkpoint = args.checkpoint
     if checkpoint is None:
-        checkpoint = DATA / "full" / (dataset_id(records(DATA)) + "-s1000") / "best.pt"
+        rows = records(data_root)
+        if not rows:
+            raise ValueError(f"没有找到训练回合 {data_root / 'episodes'}，请指定 --checkpoint 和 --reference。")
+        signature = dataset_id(rows)
+        checkpoint = data_root / "full" / f"{signature}-v3-s1000" / "best.pt"
+        if not checkpoint.is_file():
+            checkpoint = data_root / "full" / f"{signature}-s1000" / "best.pt"
     if not checkpoint.is_file():
         raise ValueError(f"没有找到 {checkpoint}，请等待首轮完成或指定 --checkpoint。")
     saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
     cfg = saved["config"]
-    if (cfg["history"], cfg["action_dim"], cfg["camera"]) != (HISTORY, 7, "obs/pixels"):
-        raise ValueError("需要本项目的固定相机 RGB、三帧历史、七维动作模型。")
-    model = build_model()
+    v3 = cfg.get("version", 2) >= 3
+    camera = "obs/pixels+obs/pixels_wrist+proprio_tactile" if v3 else "obs/pixels"
+    if (cfg["history"], cfg["action_dim"], cfg["camera"]) != (HISTORY, 7, camera):
+        raise ValueError("需要本项目的三帧历史、七维动作模型和对应的观测配置。")
+    model = build_model(cfg)
     model.load_state_dict(saved.pop("model"))
-    cost = DoorCost(model.to(device).eval(), cfg, device)
+    model = model.to(device).eval()
+    if getattr(args, "compile", False):
+        cache_root = Path(__file__).resolve().parent / ".cache"
+        os.environ.setdefault("TRITON_CACHE_DIR", str(cache_root / "triton"))
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(cache_root / "inductor"))
+        model = torch.compile(model)
+        # DoorCost calls named methods, which the compiled module forwards unchanged.
+        methods = ("encode_multimodal", "predict", "propose_pre_tanh") if v3 else ("encode", "predict")
+        for method in methods:
+            setattr(model, method, torch.compile(getattr(model, method)))
+    cost = DoorCost(model, cfg, device, prior_weight=args.prior_weight,
+                    proposal_std=args.proposal_std, idm_weight=args.idm_weight)
+    use_tactile = not getattr(args, "no_tactile", False) and cost.modality == "full"
+    mask_tactile = cost.v3 and cost.modality == "full" and getattr(args, "mask_tactile_input", False)
+
+    def encoder_sample(sample):
+        if mask_tactile:
+            return dict(sample, fingerpad_normal_force=np.zeros(2, dtype=np.float32))
+        return sample
+
     with h5py.File(args.reference, "r") as f:
         if f.attrs["split"] != "train" or not f.attrs["success"]:
             raise ValueError("目标参考必须来自成功的训练回合。")
         images = f["obs/pixels"]
-        targets = torch.cat([cost.encode(images[i:i+8]) for i in range(0, len(images), 8)])
+        if cost.v3:
+            targets = cost.encode_observations(images, f["obs/pixels_wrist"], f["obs/proprio"],
+                                               f.get("obs/fingerpad_normal_force"), f.get("obs/wrist_wrench"))
+            targets = targets[:, :cost.task_dim]
+            close_steps = np.flatnonzero(f["action"][:, 6] > 0) if "action" in f else ()
+            t_close = int(close_steps[0]) if len(close_steps) else int(0.58 * (len(targets) - 1))
+        else:
+            targets = torch.cat([cost.encode(images[i:i+8]) for i in range(0, len(images), 8)])
         if viewer:
             preview = images[:, ::2, ::2, :]
-    print(f"权重 {checkpoint} | epoch {saved['epoch']} | 目标图像 {args.reference}", flush=True)
+    print(f"规划器 {args.planner} | 权重 {checkpoint} | epoch {saved['epoch']} | 目标图像 {args.reference}", flush=True)
+    safety_cfg = SafetyConfig(
+        max_force_n=getattr(args, "max_force_n", 45.0),
+        max_torque_nm=getattr(args, "max_torque_nm", 12.0),
+        max_action_delta=getattr(args, "max_action_delta", 0.80),
+        deadline_ms=getattr(args, "deadline_ms", 50.0),
+        tare_wrench=getattr(args, "tare_wrench", False),
+    )
     results = []
     cancelled = False
     for seed in range(args.seed, args.seed + args.episodes):
-        solver = CEMSolver(cost, num_samples=args.samples, topk=args.elites,
-                           n_steps=args.iterations, device=device, seed=seed)
-        solver.configure(action_space=Box(-1., 1., (1, 7), np.float32), n_envs=1,
-                         config=SimpleNamespace(action_block=1, horizon=args.horizon))
-        env = make_env(scene=args.scene, camera_obs=True, training_sensors=True,
-                       randomize_placement=True, horizon=args.steps, seed=seed)
-        try:
-            sample = training_observation(env.reset())
-            z = cost.encode(sample["pixels"][None]).repeat(HISTORY, 1)
-            angle = float(np.rad2deg(env.get_task_state()["door_angle"]))
+        solver = make_door_planner(cost, args.horizon, seed, planner=args.planner,
+                                   samples=args.samples, elites=args.elites,
+                                   iterations=args.iterations, device=device)
+        raw_env = make_env(scene=args.scene, camera_obs=True, training_sensors=True,
+                           randomize_placement=True, horizon=args.steps, seed=seed)
+        with SimDoorAdapter(env=raw_env, safety=safety_cfg,
+                            abort_on_trip=getattr(args, "safety_abort", False),
+                            camera_lag_steps=getattr(args, "sim_camera_lag", 0)) as adapter:
+            sample = adapter.reset()
+            init_ctx = None
+            cursor = 0
+            tracker_state = {}
+            angle = float(np.rad2deg(raw_env.get_task_state()["door_angle"]))
             def draw(step_count, reference_index, success, terminal):
                 viewer.update(sample, preview[reference_index], scene=args.scene,
                               episode=len(results)+1, episodes=args.episodes, seed=seed,
                               step=step_count, steps=args.steps, epoch=saved["epoch"], angle=angle,
-                              threshold=float(np.rad2deg(env.success_angle)), success=success, terminal=terminal)
+                              threshold=float(np.rad2deg(raw_env.success_angle)), success=success, terminal=terminal)
 
-            if viewer:
-                draw(0, min(args.horizon, len(targets)-1), False, False)
             past = torch.zeros(HISTORY - 1, 7, device=device)
             warm = None
             max_angle = 0.
             for step in range(args.steps):
-                if viewer and not viewer.proceed():
-                    cancelled = True
-                    break
-                times = torch.arange(step + 1, step + 1 + args.horizon, device=device)
-                info = dict(history=z[None], past=past[None],
-                            targets=targets[times.clamp_max(len(targets)-1)][None])
-                plan = solver.solve(info, init_action=warm)["actions"]
+                plan_started = time.perf_counter()
+                current_sample = encoder_sample(sample)
+                if step == 0 and cost.v3:
+                    init_ctx = cost.make_init_context(current_sample)
+                z_curr = cost.encode_step(current_sample, init_ctx)
+                z = z_curr.repeat(HISTORY, 1) if step == 0 else torch.cat((z[1:], z_curr))
+                if cost.v3:
+                    cursor, times, reset = advance_target_cursor(
+                        z[-1, :cost.task_dim], targets, cursor, args.horizon,
+                        t_close=t_close, sample=sample, state=tracker_state, use_tactile=use_tactile,
+                    )
+                    if reset and hasattr(solver, "previous_elites"):
+                        solver.previous_elites = None
+                else:
+                    times = torch.arange(step + 1, step + 1 + args.horizon, device=device)
+                    times = times.clamp_max(len(targets) - 1)
+                viewer_seconds = 0.0
+                if viewer:
+                    reference_index = int(times[-1].item())
+                    viewer_started = time.perf_counter()
+                    if step == 0:
+                        draw(0, reference_index, False, False)
+                    if not viewer.proceed():
+                        cancelled = True
+                        break
+                    viewer_seconds = time.perf_counter() - viewer_started
+                info = dict(history=z[None], past=past[None], targets=targets[times][None])
+                if cost.v3:
+                    info["anchor"] = targets[cursor][None]
+                plan = solver.solve(info, init_action=None if cost.v3 else warm)["actions"]
                 action = plan[0, 0].tanh()
                 if not torch.isfinite(action).all():
-                    raise ValueError("CEM 产生非有限动作。")
-                obs, _, done, status = env.step(action.numpy())
+                    raise ValueError(f"{args.planner} 产生非有限动作。")
+                action_np = action.detach().cpu().numpy()
+                elapsed_ms = (time.perf_counter() - plan_started - viewer_seconds) * 1000.0
+                adapter.guard.record_plan_time(elapsed_ms)
+                sample, done, status = adapter.step(action_np)
+                past = torch.cat((past[1:], torch.as_tensor(
+                    status["executed_action"], dtype=past.dtype, device=device,
+                )[None]))
                 angle = float(np.rad2deg(status["task_state"]["door_angle"]))
                 max_angle = max(max_angle, angle)
-                sample = training_observation(obs)
                 if viewer:
-                    draw(step+1, min(step+args.horizon, len(targets)-1), status["success"], done)
+                    draw(step+1, reference_index, status["success"], done)
                 if status["success"] or done:
                     break
-                warm = plan[:, 1:]
-                z = torch.cat((z[1:], cost.encode(sample["pixels"][None])))
-                past = torch.cat((past[1:], action[None].to(device)))
+                if not cost.v3:
+                    warm = plan[:, 1:]
             if cancelled:
                 print(f"已退出，未完成的回合 seed={seed} 不计入成功率。")
                 break
+            safety = adapter.guard.summary()
             result = dict(seed=seed, steps=step+1, success=bool(status["success"]),
-                          final_angle_deg=angle, max_angle_deg=max_angle)
+                          final_angle_deg=angle, max_angle_deg=max_angle,
+                          mean_plan_ms=round(safety["mean_plan_ms"], 2),
+                          p95_plan_ms=round(safety["p95_plan_ms"], 2),
+                          overruns=safety["overruns"], clamped_steps=safety["clamped_steps"],
+                          force_trips=safety["force_trips"], workspace_trips=safety["workspace_trips"])
             print(json.dumps(result), flush=True)
             results.append(result)
-        finally:
-            env.close()
     print(f"开门成功 {sum(r['success'] for r in results)}/{len(results)}")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -148,17 +432,35 @@ def run(args, viewer=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, help="默认使用当前单门数据、种子1000的 best.pt")
-    parser.add_argument("--reference", type=Path, default=DATA/"episodes/ep_000000.h5")
+    parser.add_argument("--checkpoint", type=Path, help="默认使用参考数据集、种子1000的 best.pt")
+    parser.add_argument("--reference", type=Path, help="默认使用数据集的 ep_000000.h5")
     parser.add_argument("--scene", choices=SCENES, default="door01")
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--compile", action="store_true", help="使用 torch.compile 加速世界模型推理")
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--steps", type=int, default=HORIZON)
     parser.add_argument("--seed", type=int, default=3000)
     parser.add_argument("--horizon", type=int, default=5)
+    parser.add_argument("--planner", choices=("icem", "cem", "actor"), default="icem",
+                        help="默认 iCEM，可选择原 CEM 或直接执行 actor 提议")
+    parser.add_argument("--prior-weight", type=float, default=1.2)
+    parser.add_argument("--proposal-std", type=float, default=0.04)
+    parser.add_argument("--idm-weight", type=float, default=0.5)
+    parser.add_argument("--no-tactile", action="store_true",
+                        help="禁用指垫触觉判据，仅靠夹爪开度与开合速度判断抓稳/空夹")
+    parser.add_argument("--mask-tactile-input", "--zero-missing-tactile", action="store_true",
+                        help="将 full 模型的实时指垫触觉输入置零")
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--elites", type=int, default=6)
     parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument("--sim-camera-lag", type=int, default=0, help="模拟相机传输延迟步数")
+    parser.add_argument("--tare-wrench", action="store_true", help="回合重置时对腕部六维力传感器去皮归零")
+    parser.add_argument("--max-force-n", type=float, default=45.0, help="腕部合力安全告警阈值（N）")
+    parser.add_argument("--max-torque-nm", type=float, default=12.0, help="腕部合力矩安全告警阈值（N·m）")
+    parser.add_argument("--max-action-delta", type=float, default=0.80, help="连续控制轴每步最大动作变化率限制")
+    parser.add_argument("--deadline-ms", type=float, default=50.0, help="20 Hz 控制周期规划耗时预算（ms）")
+    parser.add_argument("--safety-abort", action="store_true",
+                        help="安全阈值触发时立即终止回合（实机默认开启，仿真默认仅统计告警）")
     parser.add_argument("--gui", action="store_true", help="打开实时控制窗口；空格暂停或继续，Esc 退出")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -166,9 +468,15 @@ if __name__ == "__main__":
         parser.error("步数、回合、规划时域和迭代数必须为正，种子非负。")
     if not 2 <= args.elites <= args.samples:
         parser.error("需要 2 <= elites <= samples。")
+    if args.sim_camera_lag < 0:
+        parser.error("--sim-camera-lag 必须非负。")
+    for name in ("max_force_n", "max_torque_nm", "max_action_delta", "deadline_ms"):
+        value = getattr(args, name)
+        if not np.isfinite(value) or value <= 0:
+            parser.error(f"--{name.replace('_', '-')} 必须为有限正数。")
     if args.gui:
         from cem_viewer import CEMViewer
-        with CEMViewer() as viewer:
+        with CEMViewer(args.planner) as viewer:
             run(args, viewer)
     else:
         run(args)

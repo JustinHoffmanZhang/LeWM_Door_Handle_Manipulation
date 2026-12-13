@@ -27,11 +27,15 @@ PROJECT = Path(__file__).resolve().parent
 DATA = PROJECT / "outputs" / "door_v1"
 SCENE_DATA = DATA.with_name("door_scenes_v1")
 SCENE_VERSION = "door-rgbd-scenes-v1"
+MULTI_DATA = DATA.with_name("door_handles_v2")
+MULTI_VERSION = "door-handles-v2"
 TRAIN_HEADROOM = 2 * GB
 
 
 def storage_options(parser):
-    parser.add_argument("--legacy", action="store_true", help="使用原有单场景数据和断点")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--multi-handle", action="store_true")
+    modes.add_argument("--legacy", action="store_true", help="使用原有单场景数据和断点")
     parser.add_argument("--max-gb", type=int, default=120, choices=range(1, 121),
                         metavar="1..120", help="整个项目的容量上限，十进制 GB")
     parser.add_argument("--reserve-gb", type=int, default=30, help="Ubuntu 系统盘保留空间，最低 30 GB")
@@ -39,7 +43,7 @@ def storage_options(parser):
 
 
 def setup(args):
-    args.out = DATA if args.legacy else SCENE_DATA
+    args.out = MULTI_DATA if args.multi_handle else DATA if args.legacy else SCENE_DATA
     if args.reserve_gb < 30:
         raise ValueError("--reserve-gb 最低为 30 GB。")
     for path in (PROJECT, PROJECT / ".git", DATA, args.out.parent, args.out, args.out / "episodes", args.out / "full"):
@@ -112,6 +116,14 @@ def episode_path(root, index):
     return root / "episodes" / f"ep_{index:06d}.h5"
 
 
+def handle_placement(index, seed):
+    # Independent balanced permutations per scene and 100-episode block.
+    rng = np.random.default_rng([seed-index, index % 10, index // 1000])
+    slot = index // 10 % 100
+    grids = ((-40,-20,0,20,40), (-40,-20,0,20,40), (-20,-10,0,10,20), (-40,-20,0,20,40))
+    return [int(rng.permutation(np.repeat(grid,20))[slot]) for grid in grids]
+
+
 def collect_one(path, index, seed, args):
     from door_task import make_env
     from door_task.environment import TASK_STATE_FIELDS
@@ -119,16 +131,29 @@ def collect_one(path, index, seed, args):
     from door_task.sensors import training_observation
 
     scene = None if args.legacy else scene_for(index)
-    env = make_env(scene=scene.name if scene else None, training_sensors=True, camera_obs=True, randomize_placement=True,
+    placement = handle_placement(index, seed) if args.out == MULTI_DATA else None
+    env = make_env(handle_height_offset=placement[3]/1000 if placement else None, scene=scene.name if scene else None, training_sensors=True, camera_obs=True, randomize_placement=True,
                    seed=seed, horizon=HORIZON)
     try:
+        if placement:
+            x, y, yaw, height = placement
+            sampler = env.placement_initializer
+            sampler.x_range = [(80+x)/1000]*2
+            sampler.y_range = [y/1000]*2
+            sampler.rotation = np.deg2rad(-90+yaw)
+            scene = env.scene_config
         obs = env.reset()
         policy = ScriptedDoorPolicy(env, obs)
         variant = protocol(index, args.legacy)
         with h5py.File(path, "w", rdcc_nbytes=1024**2) as f:
+            if placement:
+                f.attrs.update(placement_xy_mm_yaw_deg_height_mm=placement,
+                               initial_pregrasp_xyz_m=obs["handle_pos"] - .09*policy.grasp_rotation[:,2],
+                               initial_grasp_rotation=policy.grasp_rotation,
+                               hinge_xyz_m=policy.hinge, hinge_axis=policy.hinge_axis)
             if scene:
                 f.attrs.update(scene=scene.name, scene_config=json.dumps(asdict(scene), sort_keys=True))
-            f.attrs.update(version=SCENE_VERSION if scene else VERSION, index=index, seed=seed,
+            f.attrs.update(version=MULTI_VERSION if placement else SCENE_VERSION if scene else VERSION, index=index, seed=seed,
                            split=scene.split if scene else split_for(index),
                            protocol=variant, control_hz=env.control_freq, randomize=True,
                            initial_handle_xyz_m=obs["handle_pos"], mechanism="downward_lever_slide_v1",
@@ -182,7 +207,7 @@ def collect_one(path, index, seed, args):
 def episode_record(path, root):
     with h5py.File(path, "r") as f:
         legacy = root == DATA
-        if f.attrs.get("version") != (VERSION if legacy else SCENE_VERSION):
+        if f.attrs.get("version") != (MULTI_VERSION if root == MULTI_DATA else VERSION if legacy else SCENE_VERSION):
             raise ValueError(f"不支持的数据版本: {path}")
         n = int(f.attrs["steps"])
         if n < 3 or f["action"].shape != (n, 7) or any(
@@ -195,7 +220,14 @@ def episode_record(path, root):
         if not legacy:
             scene = scene_for(index)
             row["scene"] = f.attrs["scene"]
-            if row["scene"] != scene.name or json.loads(f.attrs["scene_config"]) != asdict(scene):
+            config = asdict(scene)
+            if root == MULTI_DATA:
+                placement = handle_placement(index, int(row["seed"]))
+                np.testing.assert_array_equal(f.attrs["placement_xy_mm_yaw_deg_height_mm"], placement)
+                config["height_offset"] = placement[3]/1000
+                row.update(version=MULTI_VERSION, dx_mm=placement[0], dy_mm=placement[1],
+                           yaw_deg=placement[2], height_mm=placement[3])
+            if row["scene"] != scene.name or json.loads(f.attrs["scene_config"]) != config:
                 raise ValueError(f"场景配置不匹配：{path}")
             expected_split = scene.split
         if path != episode_path(root, index) or row["split"] != expected_split:
@@ -281,13 +313,36 @@ def inspect(args):
     print(f"已核对 {len(rows)} 个回合的数组长度；首回合时间轴预览 {args.out/'alignment.gif'}")
 
 
+def remove_old_data():
+    # Delete only known data artifacts. Keep model checkpoints and experiment reports.
+    for root in (DATA, SCENE_DATA):
+        if root.is_symlink() or (root / "episodes").is_symlink():
+            raise ValueError(f"Refusing symlinked dataset: {root}")
+        for pattern in ("episodes/ep_*.h5", "episodes/ep_*.h5.partial", "manifest.csv",
+                        "manifest.csv.partial", "alignment.gif"):
+            for path in root.glob(pattern):
+                path.unlink()
+    for directory, patterns in (("approach_pose", ("approach_frames*.h5","approach_labels*.h5","candidates_*.npz")),
+                                ("branch_pilot", ("parent_*.h5","parent_*.partial"))):
+        folder = DATA / directory
+        if folder.is_symlink():
+            raise ValueError(f"Refusing symlinked directory: {folder}")
+        for pattern in patterns:
+            for path in folder.glob(pattern):
+                path.unlink()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     storage_options(parser)
     parser.add_argument("--episodes", type=int, default=1000, help="目标总回合数，含已有轨迹")
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--inspect", action="store_true", help="只检查已有轨迹并生成回放")
+    parser.add_argument("--replace-old-data", action="store_true")
+    parser.add_argument("--explore-cache", action="store_true", help="生成离策略探索和恢复轨迹缓存")
     args = parser.parse_args()
+    if args.replace_old_data and (not args.multi_handle or args.inspect or args.plan):
+        parser.error("--replace-old-data requires --multi-handle collection")
     if args.episodes < 1 or args.seed < 0:
         parser.error("回合数必须为正，种子非负。")
     setup(args)
@@ -299,8 +354,20 @@ def main():
             print(f"按已有轨迹均值 {avg/10**6:.1f} MB 估算，目标数据约 {avg*args.episodes/GB:.1f} GB。")
         return
     with pipeline_lock(args.out):
+        if args.replace_old_data:
+            # Verify a complete new episode before freeing the legacy raw data.
+            from copy import copy
+            first = copy(args)
+            first.episodes = 1
+            collect(first)
+            remove_old_data()
         if not args.inspect:
             collect(args)
+        if args.explore_cache:
+            from door_lewm import ensure_exploration_cache
+
+            require_space(args, 2 * GB)
+            print(f"探索轨迹缓存 {ensure_exploration_cache(args.out)}")
         inspect(args)
 
 

@@ -2,22 +2,19 @@
 
 基于 LeWorldModel（LEWM）开展机械臂操作门把手与开门任务的研究。
 
-项目首先在 MuJoCo 中搭建包含门板、杠杆式把手与末端执行器的仿真环境，通过脚本化策略采集操作轨迹，训练 LeWM 的编码器与预测器，在潜在空间中学习动作条件下的状态转移规律，并利用 CEM 规划实现闭环控制。关键研究问题包括接触状态突变（把手解锁、门开始移动）的预测能力，以及 SIGReg 正则化对潜在状态分离度的影响。
+项目首先在 MuJoCo 中搭建包含门板、杠杆式把手与末端执行器的仿真环境，通过脚本化策略采集操作轨迹，训练 LeWM 的编码器与预测器，在潜在空间中学习动作条件下的状态转移规律，并利用 iCEM 规划实现闭环控制。关键研究问题包括接触状态突变（把手解锁、门开始移动）的预测能力，以及 SIGReg 正则化对潜在状态分离度的影响。
 
-当前的[门把手操作环境](door_task/README.md)支持 RGB 观测、七维动作和接触事件记录。启用[训练传感器](door_task/README.md#训练传感器)可同步读取固定与腕部 RGB-D、腕部六维力/力矩、左右指垫触觉和腕部 IMU。[脚本开门策略](door_task/README.md#脚本开门)控制 Panda 抓住并下压执手，使弹簧斜舌缩回，再沿铰链轨迹拉开门。采集脚本生成 HDF5 回合及传感器回放，训练脚本用固定相机观测训练视觉基线。闭环规划待接入。
+当前的[门把手操作环境](door_task/README.md)支持 RGB 观测、七维动作和接触事件记录。启用[训练传感器](door_task/README.md#训练传感器)可同步读取固定与腕部 RGB-D、腕部六维力/力矩、左右指垫触觉和腕部 IMU。[脚本开门策略](door_task/README.md#脚本开门)控制 Panda 抓住并下压执手，使弹簧斜舌缩回，再沿铰链轨迹拉开门。采集脚本生成 HDF5 回合及传感器回放，训练脚本用固定相机观测训练视觉基线。门控入口 `./CEM_Control` 每执行一步便根据新图像重新规划。
 
-在本目录运行：
+在项目根目录使用 Python 3.10 环境。完整依赖版本见 [requirements.txt](requirements.txt)。已有项目虚拟环境时，可运行以下命令。
 
 ```bash
-PYTHONPATH= .venv/bin/python -m door_task.scripted_policy  # 自动开门
-PYTHONPATH= .venv/bin/python door_demo.py                  # 交互窗口
-PYTHONPATH= .venv/bin/python door_demo.py --headless --steps 200
-PYTHONPATH= .venv/bin/python -m door_task.check            # 物理与接口检查
+PYTHONPATH= .venv/bin/python -m door_task.scripted_policy
+PYTHONPATH= .venv/bin/python -m door_task.check
+PYTHONPATH= .venv/bin/python -m unittest door_task.test_scripted_policy
 ```
 
-若当前位于外层工作区 `~/projects/LeWM_Door_Handle`，运行 `./LeWM_Door_Handle_Manipulation/run_door.sh`，脚本会选择正确的解释器路径。在本目录可直接运行 `./run_door.sh`。
-
-官方夹爪抓取演示及运行说明见 [mujoco_gripper_demo](mujoco_gripper_demo/README.md)。
+上游 LeWM 的训练入口是 `lewm/train.py`，评估与规划入口是 `lewm/eval.py`。基准数据准备、训练和评估方法见 [LeWM README](lewm/README.md)。
 
 ## 创建数据集与全量训练
 
@@ -61,12 +58,60 @@ PYTHONPATH= MUJOCO_GL=egl .venv/bin/python -m door_task.scripted_policy --scene 
 git ls-remote --heads origin 'models/door-v1/*'
 ```
 
-## CEM 控制可视化
+## iCEM 门控与可视化
 
-在 Ubuntu 桌面终端运行：
+门控默认使用 iCEM。LeWM 的实时控制实验采用了带时间相关噪声和精英复用的 iCEM，在部分困难任务上也观察到成功率下降。本项目沿用原始 iCEM 的逐轮缩减采样和跨步精英记忆，适合检验有限推演预算下的开门表现。[LeWM 控制器对比，附录 C.2](https://arxiv.org/html/2609.36305v1#A3.SS2) · [iCEM 原论文](https://proceedings.mlr.press/v155/pinneri21a.html)
+
+默认时域为 5 步。每次规划从 32 条七维动作序列中选出 6 条精英，后两轮分别评估 16 和 12 条。扰动采用 β=2 的时间相关噪声。控制器执行代价最低序列的首个动作，再把剩余序列和精英轨迹对齐到新观测。模型评分和仿真执行使用相同的 `tanh` 动作映射。
+
+使用当前多把手数据的权重和成功训练回合作为参考，在项目目录运行：
 
 ```bash
-./CEM_Control --gui --scene door01 --report outputs/cem/door01.json
+data=outputs/door_handles_v2
+./CEM_Control --gui --scene door01 --seed 3000 \
+  --checkpoint "$data/full/5999d98061bdeb36-s1000/best.pt" \
+  --reference "$data/episodes/ep_000000.h5" --report outputs/icem/door01.json
 ```
 
+配对评估时保持权重、参考、种子和步数一致，添加 `--planner cem` 并指定独立的报告路径即可复现原规划器。JSON 报告的 `settings.planner` 标识本次使用的算法。
+
 窗口并排显示固定相机、腕部相机和本次规划末步的参考目标。下方曲线显示最近 120 步门角，横线为成功角度阈值。点击按钮或按空格暂停、继续；按 Esc 或关闭窗口退出。最终画面保留到关闭窗口。报告中的成功率只统计已完成回合。批量无窗口评估时省略 `--gui`。
+
+### 复现单门数据的接近阶段位姿标签
+
+在项目根目录运行。保留原始 `outputs/door_v1/manifest.csv`、其列出的 `episodes/*.h5`、对应的门模型 XML、环境和脚本策略代码。本次使用 Python 3.10.22、NumPy 1.26.4、SciPy 1.15.3、MuJoCo 3.3.0、robosuite 1.5.2 和 h5py 3.16.0。其余依赖见 `requirements.txt`。本批 manifest 的 SHA-256 为 `8da9cd02f0bcc5f7f1e87e2aa39f3ecc340444f7db9f6c99e30415a4deba45df`。
+
+```bash
+MUJOCO_GL=egl PYTHONPATH=. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 .venv/bin/python prepare_approach_pose.py --labels-only
+```
+
+输出为 `outputs/door_v1/approach_pose/approach_labels.h5`。每个回合的 `ep_XXXXXX.h5/labels[t]` 对应原始观测第 t 帧，按顺序存储位置误差（毫米）和朝向误差（度），类型为 float32。原回合的 seed 和 split 随组保存。默认模式（省略 `--labels-only`）还会用冻结的 LeWM 编码 RGB，写出 `approach_frames.h5`。只生成几何标签时无需权重文件。中断后同一输入可以续跑；更换输入或代码时应先移走旧的同名 partial 文件再从头生成。
+
+1. 用 HDF5 中的 seed 恢复门的摆放随机数状态，执行两次 reset。第一次对应采集时创建环境消耗的摆放抽样，第二次对应回合起点。将此时的把手位置与归档的 `initial_handle_xyz_m` 核对。
+2. 使用 `ScriptedDoorPolicy` 在该起点计算抓握朝向，沿抓握坐标系的负 Z 方向从把手抓握点偏移 9 cm 得到预抓取点。用每帧保存的门角绕铰链旋转该点及朝向，得到该帧的目标位姿。
+3. 实际夹爪位置取 `obs/proprio[t,14:17]`，朝向取 `obs/proprio[t,17:21]` 的 xyzw 四元数。位置标签为目标与实际位置的欧氏距离乘 1000；角度标签为相对旋转 `R_goal @ R_wrist.T` 的最小转角，弧度转度。
+4. 只选从回合起点开始连续标为 approach 的动作。若有 N 个动作，取第 0 至 N 帧，共 N+1 个观测，含最后一个动作执行后的观测。
+
+在项目根目录运行以下核验。本批预期 1000 个回合、66000 帧。摘要按回合名排序，涵盖回合名、seed、split、起始帧、帧数以及小端 float32 标签字节，可与已有全量缓存或另一台机器的结果核对。
+
+```bash
+.venv/bin/python - <<'PY'
+import hashlib
+import h5py
+
+digest = hashlib.sha256()
+frames = 0
+with h5py.File("outputs/door_v1/approach_pose/approach_labels.h5") as f:
+    for name in sorted(f):
+        g = f[name]
+        labels = g["labels"][:].astype("<f4")
+        frames += len(labels)
+        digest.update(f"{name}|{g.attrs['seed']}|{g.attrs['split']}|{g.attrs['start_frame']}|{len(labels)}\n".encode())
+        digest.update(labels.tobytes())
+    assert (len(f), frames) == (1000, 66000)
+print(digest.hexdigest())
+assert digest.hexdigest() == "34ce8d665a9cecc526bc451eb719ea3040af566a231062ed2fc0774a8f242e72"
+PY
+```
+
+该摘要用于逐位一致性验证。不同数值库或硬件可能产生末位差异；此时应按回合和帧比较两列标签的最大绝对差，并分别以毫米和度报告。

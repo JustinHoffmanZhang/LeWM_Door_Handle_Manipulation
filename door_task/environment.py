@@ -1,5 +1,6 @@
 """A fixed, reproducible door task built on robosuite 1.5.2 / MuJoCo 3.3.0."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -85,10 +86,12 @@ class DoorHandleEnv(Door):
 
     def __init__(self, *, camera_obs=False, training_sensors=False, seed=0, horizon=1000,
                  randomize_placement=False, success_angle=np.pi / 3,
-                 success_hold_seconds=0.25, scene=None):
+                 success_hold_seconds=0.25, scene=None, handle_height_offset=None):
         if scene is not None and scene not in SCENES:
             raise ValueError(f"Unknown door scene: {scene}")
         self.scene_config = SCENES.get(scene)
+        if handle_height_offset is not None:
+            self.scene_config = replace(self.scene_config, height_offset=handle_height_offset)
         if not 0.05 < success_angle < np.pi / 2:
             raise ValueError("success_angle must be between 0.05 and pi/2 radians")
         if horizon < 1 or success_hold_seconds <= 0:

@@ -1,0 +1,484 @@
+"""Multi-modal Door LeWM and offline exploration data collection."""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from lewm.module import ARPredictor, Embedder, MLP
+
+HISTORY = 3
+ROLLOUT = 5
+IMAGE_SIZE = 112
+CROP_Y = slice(16, 192)
+CROP_X = slice(32, 208)
+TASK_DIM = 192
+KIN_DIM = 64
+TOTAL_DIM = 256
+STATE_DIM = 33
+MODALITIES = {"full": STATE_DIM, "no_tactile": 31, "rgb_proprio": 25, "eef_only": 11}
+# Columns of the full state used by each modality, also used for cached data and weight transfer.
+STATE_COLUMNS = {
+    "full": tuple(range(STATE_DIM)),
+    "no_tactile": (*range(25), *range(27, 33)),
+    "rgb_proprio": tuple(range(25)),
+    "eef_only": tuple(range(14, 25)),
+}
+PIXEL_MEAN = (0.485, 0.456, 0.406)
+PIXEL_STD = (0.229, 0.224, 0.225)
+EXPLORE_VERSION = "explore-v1"
+
+
+def quat_xyzw_to_rot6d(quat):
+    """Return the first two rotation columns in column order."""
+    if quat.dtype not in (torch.float32, torch.float64):
+        quat = quat.float()
+    x, y, z, w = (quat / quat.norm(dim=-1, keepdim=True).clamp_min(1e-8)).unbind(-1)
+    return torch.stack((
+        1 - 2 * (y*y + z*z), 2 * (x*y + z*w), 2 * (x*z - y*w),
+        2 * (x*y - z*w), 1 - 2 * (x*x + z*z), 2 * (y*z + x*w),
+    ), dim=-1)
+
+
+def build_robot_state(proprio, pad_force=None, wrist_wrench=None, modality="full"):
+    if modality not in MODALITIES:
+        raise ValueError(f"Unknown robot state modality {modality!r}.")
+    proprio = torch.as_tensor(proprio, dtype=torch.float32)
+    compact = modality == "eef_only" and proprio.shape[-1] == 9
+    if not compact and proprio.shape[-1] < 23:
+        expected = "9 or at least 23" if modality == "eef_only" else "at least 23"
+        raise ValueError(f"{modality} expects {expected} proprio features, got {proprio.shape[-1]}.")
+    quat_start = 3 if compact else 17
+    pos_start = quat_start - 3 if modality == "eef_only" else 0
+    parts = [proprio[..., pos_start:quat_start],
+             quat_xyzw_to_rot6d(proprio[..., quat_start:quat_start + 4]),
+             proprio[..., quat_start + 4:quat_start + 6]]
+    if modality == "full":
+        if pad_force is None:
+            raise ValueError("full robot state requires fingerpad_normal_force.")
+        pad_force = torch.as_tensor(pad_force, dtype=torch.float32, device=proprio.device)
+        parts.append(pad_force.clamp_min(0).log1p())
+    if modality in ("full", "no_tactile"):
+        if wrist_wrench is None:
+            raise ValueError(f"{modality} robot state requires wrist_wrench.")
+        wrist_wrench = torch.as_tensor(wrist_wrench, dtype=torch.float32, device=proprio.device)
+        parts.append((wrist_wrench / 10.0).asinh())
+    return torch.cat(parts, dim=-1)
+
+
+def _resize_rgb(pixels, crop):
+    if isinstance(pixels, np.ndarray) and any(stride < 0 for stride in pixels.strides):
+        pixels = np.ascontiguousarray(pixels)
+    pixels = torch.as_tensor(pixels)
+    if crop and max(pixels.shape[-3:-1]) > IMAGE_SIZE:
+        pixels = pixels[..., CROP_Y, CROP_X, :]
+    h, w, _ = pixels.shape[-3:]
+    rgb = pixels.reshape(-1, h, w, 3).permute(0, 3, 1, 2).float().div_(255)
+    if (h, w) != (IMAGE_SIZE, IMAGE_SIZE):
+        rgb = F.interpolate(rgb, (IMAGE_SIZE, IMAGE_SIZE), mode="bilinear",
+                            align_corners=False, antialias=True).clamp_(0, 1)
+    return rgb.reshape(*pixels.shape[:-3], 3, IMAGE_SIZE, IMAGE_SIZE)
+
+
+def resize_fixed_crop(pixels):
+    return _resize_rgb(pixels, crop=True)
+
+
+def resize_wrist(pixels_wrist):
+    return _resize_rgb(pixels_wrist, crop=False)
+
+
+def normalize_rgb(rgb):
+    return (rgb - rgb.new_tensor(PIXEL_MEAN)[:, None, None]) / rgb.new_tensor(PIXEL_STD)[:, None, None]
+
+
+def _camera_perturbation(rgb, translation, degrees, scale_delta):
+    batch, frames, channels, height, width = rgb.shape
+    angle = rgb.new_empty(batch).uniform_(-degrees, degrees).deg2rad()
+    scale = rgb.new_empty(batch).uniform_(1 - scale_delta, 1 + scale_delta)
+    shift = rgb.new_empty(batch, 2).uniform_(-translation, translation)
+    cos, sin = angle.cos() * scale, angle.sin() * scale
+    theta = torch.stack((cos, -sin, shift[:, 0], sin, cos, shift[:, 1]), dim=-1)
+    # Stack time into channels so the entire clip shares one sampling grid.
+    flat = rgb.reshape(batch, frames * channels, height, width)
+    grid = F.affine_grid(theta.reshape(batch, 2, 3), flat.shape, align_corners=False)
+    flat = F.grid_sample(flat, grid, mode="bilinear", padding_mode="border", align_corners=False)
+
+    center = rgb.new_empty(batch, 2, 1, 1).uniform_(-1, 1)
+    sigma = rgb.new_empty(batch, 1, 1).uniform_(0.15, 0.40)
+    amplitude = rgb.new_empty(batch, 1, 1).uniform_(0.08, 0.28)
+    amplitude *= torch.rand_like(amplitude) < 0.5
+    y, x = torch.meshgrid(torch.linspace(-1, 1, height, device=rgb.device, dtype=rgb.dtype),
+                          torch.linspace(-1, 1, width, device=rgb.device, dtype=rgb.dtype), indexing="ij")
+    distance = (torch.stack((x, y)) - center).square().sum(dim=1)
+    flat = flat + (amplitude * (-distance / (2 * sigma.square())).exp())[:, None]
+
+    blur = torch.rand(batch, 1, 1, 1, device=rgb.device) < 0.3
+    blurred = F.avg_pool2d(flat, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+    noise_sigma = rgb.new_empty(batch, 1, 1, 1).uniform_(0, 0.025)
+    return (torch.where(blur, blurred, flat) + torch.randn_like(flat) * noise_sigma).reshape_as(rgb)
+
+
+def _camera_cutout(rgb):
+    batch, _, _, height, width = rgb.shape
+    shape = (batch, 1, 1)
+    h = torch.randint(8, 19, shape, device=rgb.device).clamp_max(height)
+    w = torch.randint(8, 19, shape, device=rgb.device).clamp_max(width)
+    top = (torch.rand(shape, device=rgb.device) * (height - h + 1)).long()
+    left = (torch.rand(shape, device=rgb.device) * (width - w + 1)).long()
+    y = torch.arange(height, device=rgb.device)[None, :, None]
+    x = torch.arange(width, device=rgb.device)[None, None, :]
+    cutout = ((y >= top) & (y < top + h) & (x >= left) & (x < left + w)
+              & (torch.rand(shape, device=rgb.device) < 0.3))
+    return rgb.masked_fill(cutout[:, None, None], 0)
+
+
+def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False):
+    batch = crop_seq.shape[0]
+    gain = crop_seq.new_empty(batch, 1, 3, 1, 1).uniform_(0.78, 1.22)
+    brightness = crop_seq.new_empty(batch, 1, 1, 1, 1).uniform_(-0.08, 0.08)
+    contrast = torch.empty_like(brightness).uniform_(0.8, 1.25)
+    gray_weight = torch.empty_like(brightness).uniform_(0.4, 1.0)
+    gray_weight *= torch.rand_like(brightness) < 0.35
+    luminance = crop_seq.new_tensor((0.299, 0.587, 0.114))[:, None, None]
+
+    def transform(rgb):
+        rgb = (rgb * gain - 0.5) * contrast + 0.5 + brightness
+        gray = (rgb * luminance).sum(dim=-3, keepdim=True)
+        return rgb.lerp(gray, gray_weight)
+
+    crop_seq, crop0, wrist_seq = (transform(rgb) for rgb in (crop_seq, crop0[:, None], wrist_seq))
+    if sim2real:
+        fixed = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.04, 2.5, 0.03)
+        crop0, crop_seq = fixed[:, :1], _camera_cutout(fixed[:, 1:])
+        wrist_seq = _camera_cutout(_camera_perturbation(wrist_seq, 0.025, 2.0, 0.02))
+    return tuple(normalize_rgb(rgb.clamp_(0, 1)) for rgb in (crop_seq, crop0[:, 0], wrist_seq))
+
+
+def episode_progress(actions):
+    if isinstance(actions, torch.Tensor):
+        actions = actions.detach().cpu().numpy()
+    steps = len(actions)
+    if steps == 0:
+        return np.zeros(1, dtype=np.float32)
+    closes = np.flatnonzero(actions[:, 6] > 0)
+    t_close = int(closes[0]) if closes.size else int(0.58 * steps)
+    t_pre = max(1, min(t_close - 1, t_close - 50))
+    t_grasp = min(steps, max(t_close + 1, t_close + 25))
+    # Keep the endpoints and omit coincident or out-of-order interior knots.
+    knots = [(0, 0.0)]
+    if 0 < t_pre < t_close:
+        knots.append((t_pre, 0.25))
+    if 0 < t_close < steps:
+        knots.append((t_close, 0.50))
+    if 0 < t_grasp < steps:
+        knots.append((t_grasp, 0.65))
+    knots.append((steps, 1.0))
+    return np.interp(np.arange(steps + 1), *zip(*knots)).astype(np.float32)
+
+
+def _coordinate_grid(size):
+    v, u = torch.meshgrid(torch.linspace(-1, 1, size), torch.linspace(-1, 1, size), indexing="ij")
+    return torch.stack((u, v))
+
+
+class _DownsampleBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.main = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(8, out_channels), nn.GELU(),
+            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
+            nn.GroupNorm(8, out_channels),
+        )
+        self.skip = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 1, stride=2, bias=False),
+            nn.GroupNorm(8, out_channels),
+        )
+
+    def forward(self, x):
+        return F.gelu(self.main(x) + self.skip(x))
+
+
+class SpatialTower(nn.Module):
+    def __init__(self, in_channels, out_dim=192):
+        super().__init__()
+        self.register_buffer("grid", _coordinate_grid(IMAGE_SIZE), persistent=False)
+        self.register_buffer("keypoint_grid", _coordinate_grid(28).flatten(1).T.contiguous(), persistent=False)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels + 2, 48, 5, stride=2, padding=2),
+            nn.GroupNorm(8, 48), nn.GELU(),
+        )
+        self.down1 = _DownsampleBlock(48, 64)
+        self.down2 = _DownsampleBlock(64, 128)
+        self.down3 = _DownsampleBlock(128, 192)
+        self.temperature = 0.5
+        self.project = nn.Sequential(
+            nn.Linear(512, 192), nn.LayerNorm(192), nn.GELU(), nn.Linear(192, out_dim),
+        )
+
+    def forward(self, x):
+        grid = self.grid.to(dtype=x.dtype).expand(x.shape[0], -1, -1, -1)
+        features = self.down1(self.stem(torch.cat((x, grid), dim=1)))
+        heatmaps = (features.flatten(2).float() / self.temperature).softmax(dim=-1)
+        keypoints = (heatmaps @ self.keypoint_grid.float()).flatten(1)
+        features = self.down3(self.down2(features))
+        pooled = (features.mean(dim=(-2, -1)), features.amax(dim=(-2, -1)))
+        return self.project(torch.cat((*pooled, keypoints.to(features.dtype)), dim=-1))
+
+
+class DoorJEPA(nn.Module):
+    def __init__(self, state_dim=STATE_DIM):
+        super().__init__()
+        self.state_dim = state_dim
+        self.scene_tower = SpatialTower(3, 192)
+        self.fixed_tower = SpatialTower(9, 192)
+        self.wrist_tower = SpatialTower(3, 192)
+        self.state_tower = nn.Sequential(
+            nn.Linear(state_dim * 3, 256), nn.LayerNorm(256), nn.GELU(),
+            nn.Linear(256, 192), nn.LayerNorm(192), nn.GELU(),
+        )
+        self.task_projector = MLP(192 * 4, 1024, TASK_DIM, nn.LayerNorm)
+        self.kin_projector = MLP(192 * 3, 512, KIN_DIM, nn.LayerNorm)
+        self.action_encoder = Embedder(input_dim=7, emb_dim=TOTAL_DIM)
+        self.predictor = ARPredictor(num_frames=HISTORY, depth=6, heads=8, mlp_dim=1024,
+                                     input_dim=TOTAL_DIM, hidden_dim=TOTAL_DIM,
+                                     dim_head=32, dropout=0.05)
+        self.pred_proj = MLP(TOTAL_DIM, 1024, TOTAL_DIM, nn.LayerNorm)
+        self.idm_head = MLP(TOTAL_DIM * 3, 512, 7, nn.LayerNorm)
+        self.actor_head = nn.Sequential(
+            nn.Linear(TOTAL_DIM + TASK_DIM * 2, 512), nn.LayerNorm(512), nn.GELU(),
+            nn.Linear(512, 256), nn.LayerNorm(256), nn.GELU(), nn.Linear(256, 7),
+        )
+
+    def encode_multimodal(self, crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0):
+        batch, frames = crop_seq.shape[:2]
+        f_scene = self.scene_tower(crop0)[:, None].expand(-1, frames, -1)
+        initial_crop = crop0[:, None].expand_as(crop_seq)
+        fixed = torch.cat((crop_seq, initial_crop, crop_seq - initial_crop), dim=2)
+        f_fixed = self.fixed_tower(fixed.flatten(0, 1)).reshape(batch, frames, -1)
+        f_wrist = self.wrist_tower(wrist_seq.flatten(0, 1)).reshape(batch, frames, -1)
+        initial_state = norm_state0[:, None].expand_as(norm_state_seq)
+        f_state = self.state_tower(torch.cat((norm_state_seq, initial_state,
+                                             norm_state_seq - initial_state), dim=-1))
+        z_task = self.task_projector(torch.cat((f_scene, f_fixed, f_wrist, f_state), dim=-1))
+        z_kin = self.kin_projector(torch.cat((f_scene, f_state, f_fixed), dim=-1))
+        return torch.cat((z_task, z_kin), dim=-1)
+
+    def predict(self, emb, act_emb):
+        raw = self.predictor(emb, act_emb)
+        delta = self.pred_proj(raw.reshape(-1, raw.size(-1))).reshape_as(raw)
+        return emb + delta
+
+    def propose_pre_tanh(self, z_t, goal_task):
+        return self.actor_head(torch.cat((z_t, goal_task, goal_task - z_t[..., :TASK_DIM]), dim=-1))
+
+
+def _perturb_action(rng, expert, lever_axis):
+    mode = rng.integers(6)
+    if mode == 0:
+        return rng.uniform(-1, 1, 7)
+    action = expert.copy()
+    noise = 0.35 if mode == 1 else 0.08
+    if mode == 2:
+        action[:6] *= -1
+    elif mode == 3:
+        action[:] = 0
+    elif mode == 4:
+        action[6] *= -1
+    elif mode == 5:
+        action[:3] = -0.35 * lever_axis
+        action[3:6] = 0
+    return np.clip(action + rng.normal(0, noise, 7), -1, 1)
+
+
+def _collect_exploration(job):
+    import os
+
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    os.environ.setdefault("LP_NUM_THREADS", "1")
+    from door_task import make_env
+    from door_task.scripted_policy import ScriptedDoorPolicy, rotation
+    from door_task.sensors import CAMERAS, training_observation
+
+    index, split, scene, seed, multi = job
+    rng = np.random.default_rng(seed)
+    horizon = 260
+    height = rng.uniform(-40, 40) / 1000 if multi else None
+    env = make_env(scene=scene, seed=seed, horizon=horizon, handle_height_offset=height,
+                   camera_obs=True, training_sensors=True, randomize_placement=True)
+    try:
+        if multi:
+            dx, dy = rng.uniform(-40, 40, 2)
+            sampler = env.placement_initializer
+            sampler.x_range = [(80 + dx) / 1000] * 2
+            sampler.y_range = [dy / 1000] * 2
+            sampler.rotation = np.deg2rad(-90 + rng.uniform(-20, 20))
+
+        obs = env.reset()
+        # The environment forces a post-step sample after integration. Avoid
+        # rendering the same two views at the physics-substep sample boundary.
+        for camera in CAMERAS:
+            for suffix in ("image", "depth_m"):
+                env.modify_observable(f"{camera}_{suffix}", "sampling_rate", env.control_freq / (2 * horizon))
+        policy = ScriptedDoorPolicy(env, obs)
+        # Deadlines still collect four bursts when an earlier disturbance stalls a stage.
+        schedule = (
+            ("approach", int(rng.integers(15, 41)), 40),
+            ("align", int(rng.integers(18, 34)), 95),
+            ("grasp", int(rng.integers(10, 23)), 155),
+            ("pull", int(rng.integers(4, 12)), 220),
+        )
+        actions = np.empty((horizon, 7), dtype=np.float32)
+        expert_mask = np.ones(horizon, dtype=bool)
+        sensor_keys = ("proprio", "fingerpad_normal_force", "wrist_wrench")
+
+        def observe(obs):
+            sample = training_observation(obs)
+            return {key: sample[key] for key in ("pixels", "pixels_wrist", *sensor_keys)}
+
+        frames = [observe(obs)]
+        burst, remaining, lost_contact = 0, 0, 0
+        expert_action = np.zeros(7)
+        state = env.get_task_state()
+
+        for t in range(horizon):
+            both = bool(state["left_finger_contacts"] and state["right_finger_contacts"])
+            lost_contact = lost_contact + 1 if policy.stage in ("turn", "pull") and not both else 0
+            if remaining == 0 and burst < len(schedule):
+                stage, offset, deadline = schedule[burst]
+                if (policy.stage == stage and policy.stage_steps >= offset) or t >= deadline:
+                    remaining = int(rng.integers(4, 7))
+                    burst += 1
+            if remaining:
+                action = _perturb_action(rng, expert_action, policy.lever_axis)
+                if not both:
+                    policy.contact_steps = 0
+                expert_mask[t] = False
+                remaining -= 1
+                if remaining == 0:
+                    policy.integral.fill(0)
+            else:
+                if (policy.stage == "grasp" and policy.stage_steps > 40 and not both) or lost_contact >= 3:
+                    policy._advance("approach")
+                    policy.contact_steps = 0
+                    lost_contact = 0
+                if policy.stage in ("approach", "align"):
+                    approach = policy.stage == "approach"
+                    target = policy.pivot + policy.radius
+                    if approach:
+                        target = target - 0.09 * policy.grasp_rotation[:, 2]
+                    swing = rotation(policy.hinge_axis, state["door_angle"])
+                    target = policy.hinge + swing @ (target - policy.hinge)
+                    threshold = 0.018 if approach else 0.012
+                    distance = np.linalg.norm(obs["robot0_eef_pos"] - target)
+                    if distance > threshold or obs["gripper_width_speed"][0] <= 0.065:
+                        policy.stage_steps = min(policy.stage_steps, 64 if approach else 49)
+                expert_action = action = policy.action(obs)
+            actions[t] = action
+            obs, _, done, info = env.step(actions[t])
+            frames.append(observe(obs))
+            if info["success"] or done:
+                break
+            state = info["task_state"]
+    finally:
+        env.close()
+
+    steps = len(frames) - 1
+    state = build_robot_state(*(np.stack([frame[key] for frame in frames]) for key in sensor_keys))
+    data = dict(state=state.numpy(), action=actions[:steps], expert_mask=expert_mask[:steps])
+    for field, key, resize in (("crop_pixels", "pixels", resize_fixed_crop),
+                               ("wrist_pixels", "pixels_wrist", resize_wrist)):
+        data[field] = torch.cat([
+            resize(np.stack([frame[key] for frame in frames[start:start + 32]]))
+            .movedim(1, -1).mul_(255).round_().to(torch.uint8)
+            for start in range(0, len(frames), 32)
+        ]).contiguous().numpy()
+    return index, dict(split=split, scene=scene or "", success=bool(info["success"]), steps=steps), data
+
+
+def _explore_worker_init():
+    torch.set_num_threads(1)
+
+
+def _cache_is_complete(path, count):
+    import h5py
+
+    try:
+        with h5py.File(path, "r") as cache:
+            return (cache.attrs.get("version") == EXPLORE_VERSION
+                    and bool(cache.attrs.get("complete"))
+                    and len(cache["episodes"]) >= count)
+    except (OSError, KeyError):
+        return False
+
+
+def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episodes=24,
+                             workers=min(8, os.cpu_count() or 4)):
+    """Collect train and validation perturbation trajectories into an atomic local cache."""
+    import fcntl
+    import multiprocessing
+
+    import h5py
+
+    if min(train_episodes, val_episodes, seed) < 0:
+        raise ValueError("Exploration episode counts and seed must be nonnegative.")
+    root = Path(data_root)
+    path = root / "explore_v1.h5"
+    count = train_episodes + val_episodes
+    if _cache_is_complete(path, count):
+        return path
+    root.mkdir(parents=True, exist_ok=True)
+    lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if _cache_is_complete(path, count):
+            return path
+        jobs = []
+        for split, size, scenes in (("train", train_episodes, range(1, 7)),
+                                    ("val", val_episodes, range(7, 9))):
+            names = [None] if root.name == "door_v1" else [f"door{n:02d}" for n in scenes]
+            for i in range(size):
+                index = len(jobs)
+                jobs.append((index, split, names[i % len(names)], seed + index,
+                             root.name == "door_handles_v2"))
+        partial = path.with_suffix(".h5.partial")
+        try:
+            with h5py.File(partial, "w") as cache:
+                cache.attrs.update(version=EXPLORE_VERSION, complete=False, seed=seed)
+                episodes = cache.create_group("episodes")
+
+                def write(results):
+                    for completed, (index, attrs, data) in enumerate(results, start=1):
+                        ep = episodes.create_group(f"ep_{index:04d}")
+                        ep.attrs.update(attrs)
+                        for key, value in data.items():
+                            chunks = (1, *value.shape[1:]) if value.ndim == 4 else True
+                            ep.create_dataset(key, data=value, chunks=chunks, compression="lzf")
+                        if completed % 8 == 0 or completed == count:
+                            print(f"探索轨迹 {completed}/{count}", flush=True)
+
+                if workers <= 1:
+                    threads = torch.get_num_threads()
+                    _explore_worker_init()
+                    try:
+                        write(map(_collect_exploration, jobs))
+                    finally:
+                        torch.set_num_threads(threads)
+                else:
+                    pool = multiprocessing.get_context("spawn").Pool(
+                        processes=workers, initializer=_explore_worker_init)
+                    with pool:
+                        write(pool.imap_unordered(_collect_exploration, jobs))
+                        pool.close()
+                        pool.join()
+                cache.attrs["complete"] = True
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
+    finally:
+        os.close(lock)
+    return path

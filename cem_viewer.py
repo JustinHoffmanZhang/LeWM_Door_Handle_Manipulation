@@ -14,6 +14,9 @@ class CEMViewer:
     ACCENT = (104, 219, 181)
     TARGET = (238, 188, 104)
 
+    def __init__(self, planner="icem"):
+        self.planner = "iCEM" if planner == "icem" else "CEM"
+
     def __enter__(self):
         # On X11 SDL may implement a plain window surface using GLX. Keep the
         # UI framebuffer in software so MuJoCo can bind EGL on this thread.
@@ -22,7 +25,7 @@ class CEMViewer:
         pygame.font.init()
         try:
             self.screen = pygame.display.set_mode((self.WIDTH, self.HEIGHT))
-            pygame.display.set_caption("CEM Control · LeWM")
+            pygame.display.set_caption(f"{self.planner} Control · LeWM")
             font = pygame.font.match_font("notosanscjksc,droidsansfallbackfull")
             self.font = pygame.font.Font(font, 18)
             self.large = pygame.font.Font(font, 26)
@@ -62,7 +65,7 @@ class CEMViewer:
             self.angles.clear()
         self.angles.append(angle)
         self.screen.fill(self.BG)
-        self.text(f"CEM  /  {scene}", f"CEM  /  {scene}", 24, 11, large=True)
+        self.text(f"{self.planner}  /  {scene}", f"{self.planner}  /  {scene}", 24, 11, large=True)
         self.text(f"回合 {episode}/{episodes}    种子 {seed}    权重 epoch {epoch}",
                   f"Episode {episode}/{episodes}    Seed {seed}    Epoch {epoch}", 24, 50, self.MUTED)
         for x, image, zh, en in (
