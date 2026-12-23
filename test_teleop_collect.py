@@ -16,6 +16,7 @@ import h5py
 import numpy as np
 from PIL import Image
 
+from robot_hal import DoorRobotAdapter, MirrorDoorAdapter
 from teleop_collect import (
     ACTION_FRAME, MANIFEST_COLUMNS, VERSION, EpisodeBuffer, GamepadTeleopInput,
     KeyboardTeleopInput, ScriptedDemoInput, TeleopInput, collect_teleop_episodes,
@@ -51,6 +52,25 @@ def episode_buffer(steps=8, *, stamps=None, perturb=False, depth=False):
 
 
 class DatasetTests(unittest.TestCase):
+    def test_normalize_wrist_only_rgb_and_optional_depth(self):
+        for has_depth in (False, True):
+            with self.subTest(has_depth=has_depth):
+                raw = observation(depth=has_depth)
+                raw["pixels"] = raw["depth_m"] = None
+                normalized = normalize_observation(raw)
+                np.testing.assert_array_equal(normalized["pixels"], raw["pixels_wrist"])
+                self.assertFalse(np.shares_memory(normalized["pixels"], raw["pixels_wrist"]))
+                self.assertIsNone(raw["pixels"])
+                self.assertIsNone(raw["depth_m"])
+                if has_depth:
+                    np.testing.assert_array_equal(normalized["depth_m"], raw["depth_m_wrist"])
+                    self.assertFalse(np.shares_memory(normalized["depth_m"], raw["depth_m_wrist"]))
+                    raw["pixels"] = raw["pixels_wrist"].copy()
+                    self.assertNotIn("depth_m", normalize_observation(raw))
+                else:
+                    self.assertNotIn("depth_m", normalized)
+                    self.assertNotIn("depth_m_wrist", normalized)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -471,6 +491,79 @@ class InputTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_wrist_only_collection_and_alignment_gif_with_optional_mirror(self):
+        class WristRobot(DoorRobotAdapter):
+            _period_s = 0.05
+
+            def __init__(self, depth):
+                self.depth = depth
+                self.step_index = 0
+                self.closed = False
+                self.commands = []
+
+            def frame(self):
+                obs = observation(self.step_index, depth=self.depth)
+                del obs["pixels"]
+                obs.pop("depth_m", None)
+                obs["proprio"] = np.array([0.12, 0., 1., 0., 0., 0., 1., 0.04, 0.])
+                obs["pixels_wrist"][:, 128:] = (180, 190, 200)
+                if self.depth:
+                    obs["depth_m_wrist"][:, 128:] = 0.75
+                return obs
+
+            def reset(self):
+                self.step_index = 0
+                return self.frame()
+
+            def step(self, action):
+                self.commands.append(action.copy())
+                self.step_index += 1
+                return self.frame(), False, {"executed_action": action * 0.5, "success": True}
+
+            def close(self):
+                self.closed = True
+
+        for mirrored in (False, True):
+            for depth in (False, True):
+                with self.subTest(mirrored=mirrored, depth=depth), tempfile.TemporaryDirectory() as root:
+                    physical = WristRobot(depth)
+                    adapter = MirrorDoorAdapter(physical) if mirrored else physical
+                    provider = Mock(spec=TeleopInput)
+                    provider.step.return_value = (ACTION, None, False)
+                    with patch("teleop_collect.time.sleep") as sleep:
+                        paths = collect_teleop_episodes(root, provider, env=adapter, horizon=8)
+                    sleep.assert_not_called()
+                    self.assertTrue(physical.closed)
+                    self.assertEqual(len(paths), 1)
+                    expected_command = ACTION.copy()
+                    if mirrored:
+                        expected_command[[0, 4, 5]] *= -1
+                    np.testing.assert_array_equal(physical.commands, np.tile(expected_command, (8, 1)))
+
+                    with h5py.File(paths[0], "r") as file:
+                        frames = file["obs"]
+                        np.testing.assert_array_equal(frames["pixels"][:], frames["pixels_wrist"][:])
+                        expected_color = (180, 190, 200) if mirrored else (40, 50, 60)
+                        np.testing.assert_array_equal(frames["pixels"][0, 0, 0], expected_color)
+                        np.testing.assert_allclose(frames["proprio"][:, 14], -0.12 if mirrored else 0.12)
+                        np.testing.assert_allclose(frames["time_s"][:], 0.05 * np.arange(9))
+                        np.testing.assert_array_equal(file["action"][:], np.tile(ACTION * 0.5, (8, 1)))
+                        if depth:
+                            np.testing.assert_array_equal(frames["depth_m"][:], frames["depth_m_wrist"][:])
+                            self.assertEqual(frames["depth_m"][0, 0, 0], 0.75 if mirrored else 0.25)
+                        else:
+                            self.assertNotIn("depth_m", frames)
+                            self.assertNotIn("depth_m_wrist", frames)
+                    summary = validate_teleop_dataset(root)
+                    self.assertTrue(summary["valid"], summary)
+                    self.assertEqual(summary["warnings"], [])
+                    with Image.open(Path(root) / "alignment.gif") as gif:
+                        self.assertEqual(gif.size, (512, 304))
+                        self.assertEqual(gif.n_frames, 9)
+                        frame = gif.convert("RGB")
+                        self.assertEqual(frame.getpixel((0, 0)), expected_color)
+                        self.assertEqual(frame.getpixel((256, 0)), expected_color)
+
     def test_real_robot_uses_only_adapter_pacing(self):
         from robot_hal import RealRobotAdapter, TimestampedSensorBuffer
 

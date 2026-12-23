@@ -371,7 +371,7 @@ class ScriptedDemoInput(TeleopInput):
 def normalize_observation(raw_obs, fallback_time_s=None):
     """Return HDF5 frame fields from a HAL observation or training-sensor obs."""
     fallback = float(fallback_time_s or 0.)
-    if "proprio" in raw_obs or "pixels" in raw_obs:
+    if "proprio" in raw_obs or "pixels" in raw_obs or "pixels_wrist" in raw_obs:
         sample = raw_obs
     else:
         from door_task.sensors import CAMERAS, training_observation
@@ -394,6 +394,12 @@ def normalize_observation(raw_obs, fallback_time_s=None):
         sample = training_observation(raw)
         for name in missing_depths:
             sample.pop(name, None)
+
+    if sample.get("pixels") is None and sample.get("pixels_wrist") is not None:
+        sample = dict(sample)
+        sample["pixels"] = np.array(sample["pixels_wrist"], copy=True)
+        if sample.get("depth_m") is None and sample.get("depth_m_wrist") is not None:
+            sample["depth_m"] = np.array(sample["depth_m_wrist"], copy=True)
 
     normalized = {}
     for name, (shape, dtype) in {**OBS_FIELDS, **DEPTH_FIELDS}.items():

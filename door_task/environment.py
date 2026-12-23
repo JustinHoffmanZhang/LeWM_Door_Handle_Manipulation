@@ -5,6 +5,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+from robosuite import macros
 from robosuite.controllers import load_composite_controller_config
 from robosuite.environments.manipulation.door import Door
 from robosuite.environments.manipulation.manipulation_env import ManipulationEnv
@@ -17,7 +18,7 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 
 
 from door_scenes import SCENES
-from .sensors import CAMERAS, install_sensors, robot_observables
+from .sensors import CAMERAS, install_sensors, robot_observables, training_observation
 
 TASK_STATE_FIELDS = (
     "door_angle", "door_velocity", "handle_angle", "handle_velocity",
@@ -28,11 +29,26 @@ TASK_STATE_FIELDS = (
 
 
 HANDLE_PRESSED_RAD = 0.53
+WRIST_GAZE_QPOS = {
+    "left": (0.6004, 0.4507, -0.2592, -1.8877, -0.9260, 1.6882, 1.5629),
+    "right": (-0.3519, -0.4585, -0.2079, -2.8065, -1.5836, 2.2372, 1.4051),
+}
+
+
+def wrist_rgb_observation(obs):
+    """Build a training sample from telemetry and the wrist RGB observation."""
+    image_key = CAMERAS[1] + "_image"
+    telemetry = {key: value for key, value in obs.items() if key != image_key}
+    sample = training_observation(telemetry)
+    row_step = -1 if macros.IMAGE_CONVENTION == "opengl" else 1
+    sample["pixels_wrist"] = np.ascontiguousarray(obs[image_key][::row_step])
+    return sample
 
 
 class LeverDoorObject(DoorObject):
-    def __init__(self, name="Door", scene=None):
+    def __init__(self, name="Door", scene=None, door_hand="left"):
         self.scene = scene
+        self.door_hand = door_hand
         # Reuse DoorObject's named-site interface with our project-owned MJCF.
         MujocoXMLObject.__init__(
             self, str(Path(__file__).parent / "assets" / "lever_door.xml"),
@@ -46,11 +62,11 @@ class LeverDoorObject(DoorObject):
 
 
     def _get_object_subtree(self):
+        def node(tag, name):
+            return self.worldbody.find(f".//{tag}[@name='{name}']")
+
         scene = self.scene
         if scene is not None:
-            def node(tag, name):
-                return self.worldbody.find(f".//{tag}[@name='{name}']")
-
             def offset_z(element, attr, delta):
                 values = list(map(float, element.get(attr).split()))
                 for i in range(2, len(values), 3):
@@ -74,6 +90,33 @@ class LeverDoorObject(DoorObject):
             node("joint", "hinge").set("frictionloss", str(scene.hinge_friction))
             self.tendon.find(".//joint[@joint='latch_joint']").set("coef", str(-scene.follower))
             node("geom", "panel").set("rgba", scene.panel_rgb + " 1")
+        if self.door_hand == "right":
+            def mirror_x(element, attr, offset=0.0):
+                values = list(map(float, element.get(attr).split()))
+                for i in range(0, len(values), 3):
+                    values[i] = offset - values[i]
+                element.set(attr, " ".join(f"{v:.8g}" for v in values))
+
+            # Reflect the frame at x=0.30 m, the origin of the door body.
+            for name in ("r_frame", "l_frame", "jamb_upper", "jamb_lower", "strike",
+                         "hinge_upper", "hinge_lower"):
+                mirror_x(node("geom", name), "pos", offset=0.60)
+            inertial = node("body", "door").find("inertial")
+            mirror_x(inertial, "pos")
+            w, x, y, z = map(float, inertial.get("quat").split())
+            inertial.set("quat", f"{w} {x} {-y} {-z}")
+            mirror_x(node("joint", "hinge"), "pos")
+            for name in ("latch", "bolt"):
+                mirror_x(node("body", name), "pos")
+            for name in ("rose", "inside_rose", "handle", "handle_base",
+                         "inside_neck", "inside_lever"):
+                mirror_x(node("geom", name), "fromto")
+            mirror_x(node("site", "handle"), "pos")
+            # MuJoCo builds the convex hull from the bolt nose vertices.
+            mirror_x(self.asset.find("mesh[@name='bolt_nose']"), "vertex")
+            for name, axis in (("hinge", "0 0 -1"), ("latch_joint", "0 -1 0"),
+                               ("bolt_slide", "-1 0 0")):
+                node("joint", name).set("axis", axis)
         return super()._get_object_subtree()
 
 
@@ -86,7 +129,12 @@ class DoorHandleEnv(Door):
 
     def __init__(self, *, camera_obs=False, training_sensors=False, seed=0, horizon=1000,
                  randomize_placement=False, success_angle=np.pi / 3,
-                 success_hold_seconds=0.25, scene=None, handle_height_offset=None):
+                 success_hold_seconds=0.25, scene=None, handle_height_offset=None,
+                 door_hand="left", wrist_gaze_init=False, wrist_only=False, camera_depths=None):
+        if door_hand not in WRIST_GAZE_QPOS:
+            raise ValueError(f"Unknown door hand: {door_hand}")
+        self.door_hand = door_hand
+        self.wrist_gaze_init = wrist_gaze_init
         if scene is not None and scene not in SCENES:
             raise ValueError(f"Unknown door scene: {scene}")
         self.scene_config = SCENES.get(scene)
@@ -97,6 +145,12 @@ class DoorHandleEnv(Door):
         if horizon < 1 or success_hold_seconds <= 0:
             raise ValueError("horizon and success_hold_seconds must be positive")
         self.training_sensors = training_sensors
+        self._wrist_only_camera = wrist_only and camera_obs
+        camera_names = [CAMERAS[1]] if self._wrist_only_camera else (
+            list(CAMERAS) if training_sensors and camera_obs else "agentview"
+        )
+        if camera_depths is None:
+            camera_depths = training_sensors
         self.randomize_placement = randomize_placement
         self.success_angle = float(success_angle)
         self.success_hold_steps = max(1, int(np.ceil(success_hold_seconds * 20)))
@@ -112,23 +166,29 @@ class DoorHandleEnv(Door):
             robots="Panda", controller_configs=config, initialization_noise=None,
             use_latch=True, use_object_obs=True, use_camera_obs=camera_obs,
             has_renderer=False, has_offscreen_renderer=camera_obs,
-            camera_names=list(CAMERAS) if training_sensors and camera_obs else "agentview",
-            camera_depths=training_sensors and camera_obs, camera_heights=256, camera_widths=256,
+            camera_names=camera_names, camera_depths=camera_obs and camera_depths,
+            camera_heights=256, camera_widths=256,
             control_freq=20, horizon=horizon, reward_shaping=True,
             hard_reset=False, seed=seed,
         )
 
     def _load_model(self):
         ManipulationEnv._load_model(self)
-        robot = self.robots[0].robot_model
+        panda = self.robots[0]
+        if self.wrist_gaze_init:
+            panda.init_qpos = WRIST_GAZE_QPOS[self.door_hand]
+        robot = panda.robot_model
         table_base = robot.base_xpos_offset["table"](self.table_full_size[0])
         # Leave elbow clearance while following the lowered lever around the hinge.
-        robot.set_base_xpos(np.asarray(table_base) + [-0.14, -0.15, 0.0])
+        right = self.door_hand == "right"
+        base_offset = [-0.02, 0.25, 0.0] if right else [-0.14, -0.15, 0.0]
+        robot.set_base_xpos(np.asarray(table_base) + base_offset)
         arena = TableArena(table_full_size=self.table_full_size, table_offset=self.table_offset)
         arena.set_origin([0, 0, 0])
         # Keep the complete robot, door, and handle in the dataset camera.
         camera_pos = np.array([1.2, 0.9, 1.8])
-        camera_z = camera_pos - np.array([-0.25, -0.15, 1.0])
+        camera_target = [-0.37, -0.15, 1.0] if right else [-0.25, -0.15, 1.0]
+        camera_z = camera_pos - camera_target
         camera_z /= np.linalg.norm(camera_z)
         camera_x = np.cross([0, 0, 1], camera_z)
         camera_x /= np.linalg.norm(camera_x)
@@ -136,7 +196,7 @@ class DoorHandleEnv(Door):
         camera_quat = np.empty(4)
         mujoco.mju_mat2Quat(camera_quat, np.column_stack((camera_x, camera_y, camera_z)).ravel())
         arena.set_camera("agentview", pos=camera_pos, quat=camera_quat)
-        self.door = LeverDoorObject(scene=self.scene_config)
+        self.door = LeverDoorObject(scene=self.scene_config, door_hand=self.door_hand)
         self.placement_initializer = UniformRandomSampler(
             name="DoorPlacement", mujoco_objects=self.door,
             x_range=[0.07, 0.09] if self.randomize_placement else [0.08, 0.08],
@@ -152,6 +212,14 @@ class DoorHandleEnv(Door):
         self.model.tendon.extend(self.door.tendon)
         if self.training_sensors:
             install_sensors(self.model, self.robots[0].gripper["right"])
+
+    def _initialize_sim(self, xml_string=None):
+        super()._initialize_sim(xml_string)
+        if self._wrist_only_camera:
+            # Match the framebuffer to the camera resolution without changing sampling.
+            viewport = self.sim.model.vis.global_
+            viewport.offwidth = self.camera_widths[0]
+            viewport.offheight = self.camera_heights[0]
 
     def _setup_references(self):
         super()._setup_references()
@@ -210,6 +278,14 @@ class DoorHandleEnv(Door):
             readers[index] = depth_m
             names[index] = cam_name + "_depth_m"
         return readers, names
+
+    def _update_observables(self, force=False):
+        if force or not self._wrist_only_camera:
+            return super()._update_observables(force=force)
+        # The reset and post-step updates render the final observation already.
+        for observable in self._observables.values():
+            if observable.modality != "image":
+                observable.update(timestep=self.model_timestep, obs_cache=self._obs_cache)
 
     def _contact_state(self, include_forces=True):
         data = self.sim.data

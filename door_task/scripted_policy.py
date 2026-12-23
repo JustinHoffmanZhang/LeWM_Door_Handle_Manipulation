@@ -29,12 +29,15 @@ class ScriptedDoorPolicy:
         self.hinge = data.xanchor[hinge].copy()
         self.hinge_axis = data.xaxis[hinge].copy()
         self.pivot = data.xanchor[lever].copy()
-        self.lever_axis = data.xaxis[lever].copy()
+        self.turn_axis = data.xaxis[lever].copy()
         self.radius = obs["handle_pos"] - self.pivot
+        # The tip sits in front of the spindle on both door variants.
+        outward = np.sign(np.dot(self.radius, self.turn_axis)) * self.turn_axis
+        self.lever_axis = -outward  # Inward axis used by pull probes.
         # Grip-site X spans the fingers, Z points from the palm to the tips.
-        outward = -self.lever_axis
-        along = np.cross(outward, self.hinge_axis)
-        top_down = np.column_stack((outward, along, -self.hinge_axis))
+        up = np.array([0.0, 0.0, 1.0])
+        along = np.cross(outward, up)
+        top_down = np.column_stack((outward, along, -up))
         self.grasp_rotation = rotation(along, np.deg2rad(-65)) @ top_down
         self.integral = np.zeros(3)
         self.stage = "approach"
@@ -71,7 +74,8 @@ class ScriptedDoorPolicy:
             lever_angle = 0.64
             door_angle = min(self.env.success_angle + 0.20, door_angle + 0.06)
 
-        turn = rotation(self.lever_axis, lever_angle)
+        # The joint axes define positive travel downward and outward.
+        turn = rotation(self.turn_axis, lever_angle)
         swing = rotation(self.hinge_axis, door_angle)
         position = self.pivot + turn @ self.radius
         if self.stage == "approach":
@@ -89,9 +93,10 @@ class ScriptedDoorPolicy:
         return np.clip(np.r_[delta_pos, delta_rot, gripper], -1.0, 1.0)
 
 
-def run_episode(seed, randomize, horizon, gif=None, scene=None):
+def run_episode(seed, randomize, horizon, gif=None, scene=None, *,
+                door_hand="left", wrist_gaze_init=False):
     env = make_env(scene=scene, seed=seed, randomize_placement=randomize, horizon=horizon,
-                   camera_obs=gif is not None)
+                   camera_obs=gif is not None, door_hand=door_hand, wrist_gaze_init=wrist_gaze_init)
     if gif is not None:
         from PIL import Image
         from robosuite import macros
@@ -134,6 +139,8 @@ def run_episode(seed, randomize, horizon, gif=None, scene=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene", choices=SCENES, help="Door configuration ID")
+    parser.add_argument("--door-hand", choices=("left", "right"), default="left")
+    parser.add_argument("--wrist-gaze-init", action="store_true")
     parser.add_argument("--seed", type=int, default=0, help="First episode seed")
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--randomize", action="store_true", help="Randomize door placement")
@@ -146,7 +153,8 @@ def main():
     results = []
     for index in range(args.episodes):
         result = run_episode(args.seed + index, args.randomize, args.steps,
-                             args.gif if index == 0 else None, args.scene)
+                             args.gif if index == 0 else None, args.scene,
+                             door_hand=args.door_hand, wrist_gaze_init=args.wrist_gaze_init)
         results.append(result)
         print(json.dumps(result), flush=True)
     successes = sum(result["success"] for result in results)

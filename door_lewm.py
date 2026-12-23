@@ -1,5 +1,6 @@
 """Multi-modal Door LeWM and offline exploration data collection."""
 
+import inspect
 import os
 from pathlib import Path
 
@@ -19,6 +20,7 @@ TASK_DIM = 192
 KIN_DIM = 64
 TOTAL_DIM = 256
 STATE_DIM = 33
+CAMERA_MODES = ("dual", "wrist_only")
 MODALITIES = {"full": STATE_DIM, "no_tactile": 31, "rgb_proprio": 25, "eef_only": 11}
 # Columns of the full state used by each modality, also used for cached data and weight transfer.
 STATE_COLUMNS = {
@@ -27,9 +29,105 @@ STATE_COLUMNS = {
     "rgb_proprio": tuple(range(25)),
     "eef_only": tuple(range(14, 25)),
 }
+_WRENCH_SIGNS = (-1, 1, 1, 1, -1, -1)
+_JOINT_SIGNS = (-1, 1, -1, 1, -1, 1, -1)
+_FULL_STATE_SIGNS = (
+    *_JOINT_SIGNS, *_JOINT_SIGNS,
+    -1, 1, 1,                 # EEF position
+    1, -1, -1, -1, 1, 1,      # EEF rotation columns
+    1, 1, 1, 1,               # Gripper and pad force
+    *_WRENCH_SIGNS,
+)
+_STATE_NEGATED_COLUMNS = {
+    modality: tuple(i for i, column in enumerate(columns) if _FULL_STATE_SIGNS[column] == -1)
+    for modality, columns in STATE_COLUMNS.items()
+}
 PIXEL_MEAN = (0.485, 0.456, 0.406)
 PIXEL_STD = (0.229, 0.224, 0.225)
 EXPLORE_VERSION = "explore-v1"
+
+
+def _require_features(values, size, name):
+    if not values.ndim or values.shape[-1] != size:
+        raise ValueError(f"{name} must have {size} features on the last axis.")
+
+
+def _negate_columns(values, columns):
+    if torch.is_tensor(values):
+        result = values.clone(memory_format=torch.contiguous_format)
+    else:
+        result = values.copy(order="C")
+    result[..., columns] = -values[..., columns]
+    return result
+
+
+def _flip(values, axis):
+    if torch.is_tensor(values):
+        return torch.flip(values, dims=(axis,)).contiguous()
+    return np.ascontiguousarray(np.flip(values, axis=axis))
+
+
+def mirror_door_action(action) -> np.ndarray | torch.Tensor:
+    """Reflect translations and axial rotations across the sagittal plane."""
+    _require_features(action, 7, "Action")
+    return _negate_columns(action, (0, 4, 5))
+
+
+def mirror_door_observation(sample: dict) -> dict:
+    """Reflect RGB, depth, proprioception and force readings in a new sample."""
+    mirrored = dict(sample)
+    for key in ("pixels", "pixels_wrist"):
+        if (pixels := sample.get(key)) is not None:
+            mirrored[key] = _flip(pixels, -2)
+    for key in ("depth_m", "depth_m_wrist"):
+        if (depth := sample.get(key)) is not None:
+            axis = -2 if depth.ndim >= 3 and depth.shape[-1] == 1 else -1
+            if isinstance(depth, np.ndarray):
+                mirrored[key] = np.flip(depth, axis=axis).copy(order="C")
+            else:
+                mirrored[key] = _flip(depth, axis)
+    if (proprio := sample.get("proprio")) is not None:
+        if proprio.ndim and proprio.shape[-1] == 9:
+            columns = (0, 4, 5)
+        elif proprio.ndim and proprio.shape[-1] >= 23:
+            columns = (0, 2, 4, 6, 7, 9, 11, 13, 14, 18, 19)
+        else:
+            raise ValueError("Proprio must have 9 or at least 23 features on the last axis.")
+        mirrored["proprio"] = _negate_columns(proprio, columns)
+    if (pad_force := sample.get("fingerpad_normal_force")) is not None:
+        _require_features(pad_force, 2, "Fingerpad normal force")
+        mirrored["fingerpad_normal_force"] = _flip(pad_force, -1)
+    if (wrench := sample.get("wrist_wrench")) is not None:
+        _require_features(wrench, 6, "Wrist wrench")
+        mirrored["wrist_wrench"] = _negate_columns(wrench, (0, 4, 5))
+    return mirrored
+
+
+def mirror_robot_state(state, modality="full") -> np.ndarray | torch.Tensor:
+    """Reflect the features produced by build_robot_state for this modality."""
+    if modality not in MODALITIES:
+        raise ValueError(f"Unknown robot state modality {modality!r}.")
+    _require_features(state, MODALITIES[modality], "Robot state")
+    mirrored = _negate_columns(state, _STATE_NEGATED_COLUMNS[modality])
+    if modality == "full":
+        mirrored[..., 25:27] = state[..., (26, 25)]
+    return mirrored
+
+
+def supported_make_env_kwargs(make_env_fn, **optional_kwargs) -> dict:
+    """Keep optional arguments accepted by the environment factory."""
+    def keyword_parameters(fn):
+        params = inspect.signature(fn).parameters.values()
+        names = {p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+        return names, any(p.kind == p.VAR_KEYWORD for p in params)
+
+    names, variadic = keyword_parameters(make_env_fn)
+    if variadic and getattr(make_env_fn, "__module__", "").startswith("door_task"):
+        from door_task.environment import DoorHandleEnv
+
+        init_names, variadic = keyword_parameters(DoorHandleEnv.__init__)
+        names.update(init_names)
+    return {key: value for key, value in optional_kwargs.items() if variadic or key in names}
 
 
 def quat_xyzw_to_rot6d(quat):
@@ -136,7 +234,7 @@ def _camera_cutout(rgb):
     return rgb.masked_fill(cutout[:, None, None], 0)
 
 
-def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False):
+def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False, wrist_only=False):
     batch = crop_seq.shape[0]
     gain = crop_seq.new_empty(batch, 1, 3, 1, 1).uniform_(0.78, 1.22)
     brightness = crop_seq.new_empty(batch, 1, 1, 1, 1).uniform_(-0.08, 0.08)
@@ -150,21 +248,36 @@ def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False):
         gray = (rgb * luminance).sum(dim=-3, keepdim=True)
         return rgb.lerp(gray, gray_weight)
 
-    crop_seq, crop0, wrist_seq = (transform(rgb) for rgb in (crop_seq, crop0[:, None], wrist_seq))
+    crop_seq, crop0 = transform(crop_seq), transform(crop0[:, None])
+    if sim2real and wrist_only:
+        clip = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.008, 0.8, 0.01)
+        crop0_out = normalize_rgb(clip[:, 0].clamp_(0, 1))
+        seq_out = normalize_rgb(_camera_cutout(clip[:, 1:]).clamp_(0, 1))
+        return seq_out, crop0_out, seq_out
+
+    wrist_seq = transform(wrist_seq)
     if sim2real:
         fixed = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.04, 2.5, 0.03)
         crop0, crop_seq = fixed[:, :1], _camera_cutout(fixed[:, 1:])
-        wrist_seq = _camera_cutout(_camera_perturbation(wrist_seq, 0.025, 2.0, 0.02))
+        wrist_seq = _camera_cutout(_camera_perturbation(wrist_seq, 0.008, 0.8, 0.01))
     return tuple(normalize_rgb(rgb.clamp_(0, 1)) for rgb in (crop_seq, crop0[:, 0], wrist_seq))
 
 
-def episode_progress(actions):
+def episode_progress(actions, expert_mask=None):
     if isinstance(actions, torch.Tensor):
         actions = actions.detach().cpu().numpy()
     steps = len(actions)
     if steps == 0:
         return np.zeros(1, dtype=np.float32)
-    closes = np.flatnonzero(actions[:, 6] > 0)
+    closing = actions[:, 6] > 0
+    closes = np.flatnonzero(closing)
+    if expert_mask is not None:
+        if isinstance(expert_mask, torch.Tensor):
+            expert_mask = expert_mask.detach().cpu().numpy()
+        mask = np.asarray(expert_mask, dtype=bool).reshape(-1)
+        expert_closes = np.flatnonzero(closing & mask)
+        if expert_closes.size:
+            closes = expert_closes
     t_close = int(closes[0]) if closes.size else int(0.58 * steps)
     t_pre = max(1, min(t_close - 1, t_close - 50))
     t_grasp = min(steps, max(t_close + 1, t_close + 25))
@@ -304,12 +417,16 @@ def _collect_exploration(job):
     from door_task.scripted_policy import ScriptedDoorPolicy, rotation
     from door_task.sensors import CAMERAS, training_observation
 
-    index, split, scene, seed, multi = job
+    index, split, scene, seed, multi = job[:5]
+    door_hand, wrist_gaze_init = job[5:] if len(job) != 5 else ("left", False)
+    if door_hand not in ("left", "right"):
+        raise ValueError(f"Unknown door hand {door_hand!r}.")
     rng = np.random.default_rng(seed)
     horizon = 260
     height = rng.uniform(-40, 40) / 1000 if multi else None
     env = make_env(scene=scene, seed=seed, horizon=horizon, handle_height_offset=height,
-                   camera_obs=True, training_sensors=True, randomize_placement=True)
+                   camera_obs=True, training_sensors=True, randomize_placement=True,
+                   **supported_make_env_kwargs(make_env, door_hand=door_hand, wrist_gaze_init=wrist_gaze_init))
     try:
         if multi:
             dx, dy = rng.uniform(-40, 40, 2)
@@ -404,20 +521,22 @@ def _explore_worker_init():
     torch.set_num_threads(1)
 
 
-def _cache_is_complete(path, count):
+def _cache_is_complete(path, count, door_hand="left", wrist_gaze_init=False):
     import h5py
 
     try:
         with h5py.File(path, "r") as cache:
             return (cache.attrs.get("version") == EXPLORE_VERSION
                     and bool(cache.attrs.get("complete"))
+                    and cache.attrs.get("door_hand", "left") == door_hand
+                    and bool(cache.attrs.get("wrist_gaze_init", False)) == bool(wrist_gaze_init)
                     and len(cache["episodes"]) >= count)
     except (OSError, KeyError):
         return False
 
 
 def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episodes=24,
-                             workers=min(8, os.cpu_count() or 4)):
+                             workers=min(8, os.cpu_count() or 4), door_hand="left", wrist_gaze_init=False):
     """Collect train and validation perturbation trajectories into an atomic local cache."""
     import fcntl
     import multiprocessing
@@ -426,16 +545,18 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
 
     if min(train_episodes, val_episodes, seed) < 0:
         raise ValueError("Exploration episode counts and seed must be nonnegative.")
+    if door_hand not in ("left", "right"):
+        raise ValueError(f"Unknown door hand {door_hand!r}.")
     root = Path(data_root)
     path = root / "explore_v1.h5"
     count = train_episodes + val_episodes
-    if _cache_is_complete(path, count):
+    if _cache_is_complete(path, count, door_hand, wrist_gaze_init):
         return path
     root.mkdir(parents=True, exist_ok=True)
     lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if _cache_is_complete(path, count):
+        if _cache_is_complete(path, count, door_hand, wrist_gaze_init):
             return path
         jobs = []
         for split, size, scenes in (("train", train_episodes, range(1, 7)),
@@ -444,11 +565,12 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
             for i in range(size):
                 index = len(jobs)
                 jobs.append((index, split, names[i % len(names)], seed + index,
-                             root.name == "door_handles_v2"))
+                             root.name == "door_handles_v2", door_hand, wrist_gaze_init))
         partial = path.with_suffix(".h5.partial")
         try:
             with h5py.File(partial, "w") as cache:
-                cache.attrs.update(version=EXPLORE_VERSION, complete=False, seed=seed)
+                cache.attrs.update(version=EXPLORE_VERSION, complete=False, seed=seed,
+                                   door_hand=door_hand, wrist_gaze_init=bool(wrist_gaze_init))
                 episodes = cache.create_group("episodes")
 
                 def write(results):

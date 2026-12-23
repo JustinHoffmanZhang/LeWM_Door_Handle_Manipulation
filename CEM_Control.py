@@ -11,10 +11,11 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from door_lewm import HISTORY, build_robot_state, resize_fixed_crop, resize_wrist
+from door_lewm import (CAMERA_MODES, HISTORY, build_robot_state, mirror_door_action, mirror_door_observation,
+                       resize_fixed_crop, resize_wrist, supported_make_env_kwargs)
 from door_planner import make_door_planner
 from door_scenes import SCENES
-from door_v1 import DATA, HORIZON, MULTI_DATA, SCENE_DATA, records
+from door_v1 import DATA, HORIZON, JAKA_DATA, JAKA_ENV_OPTIONS, MULTI_DATA, SCENE_DATA, records
 from door_v1_train import build_model, dataset_id
 from robot_hal import SafetyConfig, SimDoorAdapter
 
@@ -28,11 +29,15 @@ def _inference_autocast(device):
 class DoorCost:
     """Score bounded OSC actions with the frozen, action-conditioned predictor."""
 
-    def __init__(self, model, config, device, prior_weight=1.2, proposal_std=0.04, idm_weight=0.5):
+    def __init__(self, model, config, device, prior_weight=1.2, proposal_std=0.04, idm_weight=0.5,
+                 camera_mode=None):
         self.model = model
         self.device = device
         self.v3 = config.get("version", 2) >= 3
         self.modality = config.get("modality", "full")
+        self.camera_mode = config.get("camera_mode", "dual") if camera_mode is None else camera_mode
+        if self.camera_mode not in CAMERA_MODES:
+            raise ValueError(f"Unknown camera mode {self.camera_mode!r}.")
         self.task_dim = config.get("task_dim", 192)
         self.prior_weight = prior_weight
         self.proposal_std = proposal_std
@@ -64,17 +69,20 @@ class DoorCost:
     def encode_observations(self, pixels, pixels_wrist, proprio, pad_force=None, wrist_wrench=None, init_obs=None):
         """Encode a frame or trajectory relative to its initial observation."""
         with torch.inference_mode(), _inference_autocast(self.device):
-            if pixels.ndim == 3:
-                pixels, pixels_wrist = pixels[None], pixels_wrist[None]
+            wrist_only = self.camera_mode == "wrist_only"
+            if (pixels_wrist if wrist_only else pixels).ndim == 3:
+                if not wrist_only:
+                    pixels = pixels[None]
+                pixels_wrist = pixels_wrist[None]
                 proprio = proprio[None]
                 pad_force = pad_force[None] if pad_force is not None else None
                 wrist_wrench = wrist_wrench[None] if wrist_wrench is not None else None
 
             embeddings = []
-            for start in range(0, len(pixels), 16):
+            for start in range(0, len(pixels_wrist if wrist_only else pixels), 16):
                 frames = slice(start, start + 16)
-                crop = self._normalize_rgb(resize_fixed_crop(pixels[frames]))
                 wrist = self._normalize_rgb(resize_wrist(pixels_wrist[frames]))
+                crop = wrist if wrist_only else self._normalize_rgb(resize_fixed_crop(pixels[frames]))
                 state = self._normalize_state(proprio[frames],
                                               pad_force[frames] if pad_force is not None else None,
                                               wrist_wrench[frames] if wrist_wrench is not None else None)
@@ -86,7 +94,10 @@ class DoorCost:
             return torch.cat(embeddings)
 
     def make_init_context(self, sample0):
-        crop0 = self._normalize_rgb(resize_fixed_crop(sample0["pixels"][None]))
+        if self.camera_mode == "wrist_only":
+            crop0 = self._normalize_rgb(resize_wrist(sample0["pixels_wrist"][None]))
+        else:
+            crop0 = self._normalize_rgb(resize_fixed_crop(sample0["pixels"][None]))
         state0 = self._normalize_state(sample0["proprio"], sample0.get("fingerpad_normal_force"),
                                        sample0.get("wrist_wrench"))[None]
         return dict(crop0=crop0, norm_state0=state0)
@@ -94,7 +105,8 @@ class DoorCost:
     def encode_step(self, sample, init_ctx):
         if not self.v3:
             return self.encode(sample["pixels"][None])
-        return self.encode_observations(sample["pixels"], sample["pixels_wrist"], sample["proprio"],
+        pixels = None if self.camera_mode == "wrist_only" else sample["pixels"]
+        return self.encode_observations(pixels, sample["pixels_wrist"], sample["proprio"],
                                         sample.get("fingerpad_normal_force"), sample.get("wrist_wrench"), init_ctx)
 
     def get_action(self, info, horizon=1, prefix_actions=None):
@@ -106,6 +118,8 @@ class DoorCost:
             z = info["history"].to(self.device)
             past = info["past"].to(self.device)
             goals = info["targets"].to(self.device)
+            if "anchor" in info:
+                goals = goals + 0.5 * (z[:, -1, :self.task_dim] - info["anchor"].to(self.device))[:, None]
             step_offset = 0
             if prefix_actions is not None and prefix_actions.shape[1] > 0:
                 step_offset = prefix_actions.shape[1]
@@ -253,6 +267,63 @@ def advance_target_cursor(z_curr_task, targets, cursor, horizon, *, t_close=115,
     return new_cursor, times, reset
 
 
+def _default_reference(default):
+    if default.is_file():
+        with h5py.File(default, "r") as episode:
+            if episode.attrs.get("split") == "train" and episode.attrs.get("success", False):
+                return default
+
+    first_success = best_expert = None
+    best_distance = float("inf")
+    for path in sorted(default.parent.glob("ep_*.h5")):
+        if path == default:
+            continue
+        with h5py.File(path, "r") as episode:
+            attrs = episode.attrs
+            if attrs.get("split") != "train" or not attrs.get("success", False):
+                continue
+            if first_success is None:
+                first_success = path
+            placement = attrs.get("placement_xy_mm_yaw_deg_height_mm")
+            if attrs.get("protocol") == "expert" and placement is not None:
+                distance = np.abs(placement).sum()
+                if distance < best_distance:
+                    best_expert, best_distance = path, distance
+    if first_success is None:
+        raise ValueError(f"没有找到成功的训练回合：{default.parent}")
+    return best_expert or first_success
+
+
+def control_paths(reference, checkpoint):
+    data_roots = (JAKA_DATA, DATA, MULTI_DATA, SCENE_DATA)
+    reference_path = Path("episodes/ep_000000.h5")
+    data_root = next((root for path in (reference, checkpoint) if path is not None
+                      for root in data_roots if path.resolve().is_relative_to(root)), None)
+    if data_root is None:
+        if any((JAKA_DATA / "episodes").glob("ep_*.h5")):
+            data_root = JAKA_DATA
+        else:
+            data_root = next((root for root in data_roots[1:] if (root / reference_path).is_file()), DATA)
+    if checkpoint is None:
+        rows = records(data_root)
+        if not rows:
+            raise ValueError(f"没有找到训练回合 {data_root / 'episodes'}，请指定 --checkpoint 和 --reference。")
+        signature = dataset_id(rows)
+        checkpoints = data_root / "full"
+        v3_checkpoint = checkpoints / f"{signature}-v3-s1000" / "best.pt"
+        if data_root == JAKA_DATA:
+            wrist_checkpoints = checkpoints.glob(f"{signature}-v3-s1000*wrist_only*/best.pt")
+            checkpoint = max((path for path in wrist_checkpoints if path.is_file()),
+                             key=lambda path: (path.stat().st_mtime_ns, path), default=v3_checkpoint)
+        else:
+            legacy_checkpoint = checkpoints / f"{signature}-s1000" / "best.pt"
+            candidates = (v3_checkpoint, legacy_checkpoint)
+            checkpoint = next((path for path in candidates if path.is_file()), v3_checkpoint)
+    if reference is None:
+        reference = _default_reference(data_root / reference_path)
+    return reference, checkpoint
+
+
 @torch.inference_mode()
 def run(args, viewer=None):
     from door_task import make_env
@@ -264,32 +335,24 @@ def run(args, viewer=None):
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA 不可用，可使用 --device cpu。")
-    data_roots = (DATA, MULTI_DATA, SCENE_DATA)
-    reference_path = Path("episodes/ep_000000.h5")
-    data_root = next((root for root in data_roots if (root / reference_path).is_file()), DATA)
-    if args.reference is not None and args.reference.resolve().parent.parent in data_roots:
-        data_root = args.reference.resolve().parent.parent
-    elif args.checkpoint is not None:
-        data_root = next((root for root in data_roots if root / "full" in args.checkpoint.resolve().parents), data_root)
-    if args.reference is None:
-        args.reference = data_root / reference_path
-    checkpoint = args.checkpoint
-    if checkpoint is None:
-        rows = records(data_root)
-        if not rows:
-            raise ValueError(f"没有找到训练回合 {data_root / 'episodes'}，请指定 --checkpoint 和 --reference。")
-        signature = dataset_id(rows)
-        checkpoint = data_root / "full" / f"{signature}-v3-s1000" / "best.pt"
-        if not checkpoint.is_file():
-            checkpoint = data_root / "full" / f"{signature}-s1000" / "best.pt"
+    args.reference, checkpoint = control_paths(args.reference, args.checkpoint)
+    jaka = any(path.resolve().is_relative_to(JAKA_DATA) for path in (args.reference, checkpoint))
+    env_options = dict(JAKA_ENV_OPTIONS) if jaka else dict(door_hand="left", wrist_gaze_init=False)
+    for key in env_options:
+        if (override := getattr(args, key, None)) is not None:
+            env_options[key] = override
     if not checkpoint.is_file():
         raise ValueError(f"没有找到 {checkpoint}，请等待首轮完成或指定 --checkpoint。")
     saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
     cfg = saved["config"]
     v3 = cfg.get("version", 2) >= 3
-    camera = "obs/pixels+obs/pixels_wrist+proprio_tactile" if v3 else "obs/pixels"
-    if (cfg["history"], cfg["action_dim"], cfg["camera"]) != (HISTORY, 7, camera):
+    cameras = (("obs/pixels+obs/pixels_wrist+proprio_tactile", "obs/pixels_wrist+proprio")
+               if v3 else ("obs/pixels",))
+    if (cfg["history"], cfg["action_dim"]) != (HISTORY, 7) or cfg["camera"] not in cameras:
         raise ValueError("需要本项目的三帧历史、七维动作模型和对应的观测配置。")
+    camera_mode = "wrist_only" if getattr(args, "wrist_only", False) else cfg.get("camera_mode", "dual")
+    if camera_mode == "wrist_only" and not v3:
+        raise ValueError("The wrist_only camera mode requires a v3 DoorJEPA checkpoint.")
     model = build_model(cfg)
     model.load_state_dict(saved.pop("model"))
     model = model.to(device).eval()
@@ -303,9 +366,10 @@ def run(args, viewer=None):
         for method in methods:
             setattr(model, method, torch.compile(getattr(model, method)))
     cost = DoorCost(model, cfg, device, prior_weight=args.prior_weight,
-                    proposal_std=args.proposal_std, idm_weight=args.idm_weight)
+                    proposal_std=args.proposal_std, idm_weight=args.idm_weight, camera_mode=camera_mode)
     use_tactile = not getattr(args, "no_tactile", False) and cost.modality == "full"
     mask_tactile = cost.v3 and cost.modality == "full" and getattr(args, "mask_tactile_input", False)
+    mirror_policy = getattr(args, "mirror_policy", False)
 
     def encoder_sample(sample):
         if mask_tactile:
@@ -315,7 +379,7 @@ def run(args, viewer=None):
     with h5py.File(args.reference, "r") as f:
         if f.attrs["split"] != "train" or not f.attrs["success"]:
             raise ValueError("目标参考必须来自成功的训练回合。")
-        images = f["obs/pixels"]
+        images = f.get("obs/pixels") if cost.camera_mode == "wrist_only" else f["obs/pixels"]
         if cost.v3:
             targets = cost.encode_observations(images, f["obs/pixels_wrist"], f["obs/proprio"],
                                                f.get("obs/fingerpad_normal_force"), f.get("obs/wrist_wrench"))
@@ -325,7 +389,7 @@ def run(args, viewer=None):
         else:
             targets = torch.cat([cost.encode(images[i:i+8]) for i in range(0, len(images), 8)])
         if viewer:
-            preview = images[:, ::2, ::2, :]
+            preview = (images if images is not None else f["obs/pixels_wrist"])[:, ::2, ::2, :]
     print(f"规划器 {args.planner} | 权重 {checkpoint} | epoch {saved['epoch']} | 目标图像 {args.reference}", flush=True)
     safety_cfg = SafetyConfig(
         max_force_n=getattr(args, "max_force_n", 45.0),
@@ -341,17 +405,18 @@ def run(args, viewer=None):
                                    samples=args.samples, elites=args.elites,
                                    iterations=args.iterations, device=device)
         raw_env = make_env(scene=args.scene, camera_obs=True, training_sensors=True,
-                           randomize_placement=True, horizon=args.steps, seed=seed)
+                           randomize_placement=True, horizon=args.steps, seed=seed,
+                           **supported_make_env_kwargs(make_env, **env_options))
         with SimDoorAdapter(env=raw_env, safety=safety_cfg,
                             abort_on_trip=getattr(args, "safety_abort", False),
                             camera_lag_steps=getattr(args, "sim_camera_lag", 0)) as adapter:
-            sample = adapter.reset()
+            raw_sample = adapter.reset()
             init_ctx = None
             cursor = 0
             tracker_state = {}
             angle = float(np.rad2deg(raw_env.get_task_state()["door_angle"]))
             def draw(step_count, reference_index, success, terminal):
-                viewer.update(sample, preview[reference_index], scene=args.scene,
+                viewer.update(raw_sample, preview[reference_index], scene=args.scene,
                               episode=len(results)+1, episodes=args.episodes, seed=seed,
                               step=step_count, steps=args.steps, epoch=saved["epoch"], angle=angle,
                               threshold=float(np.rad2deg(raw_env.success_angle)), success=success, terminal=terminal)
@@ -361,6 +426,7 @@ def run(args, viewer=None):
             max_angle = 0.
             for step in range(args.steps):
                 plan_started = time.perf_counter()
+                sample = mirror_door_observation(raw_sample) if mirror_policy else raw_sample
                 current_sample = encoder_sample(sample)
                 if step == 0 and cost.v3:
                     init_ctx = cost.make_init_context(current_sample)
@@ -394,11 +460,16 @@ def run(args, viewer=None):
                 if not torch.isfinite(action).all():
                     raise ValueError(f"{args.planner} 产生非有限动作。")
                 action_np = action.detach().cpu().numpy()
+                if mirror_policy:
+                    action_np = mirror_door_action(action_np)
                 elapsed_ms = (time.perf_counter() - plan_started - viewer_seconds) * 1000.0
                 adapter.guard.record_plan_time(elapsed_ms)
-                sample, done, status = adapter.step(action_np)
+                raw_sample, done, status = adapter.step(action_np)
+                executed = status["executed_action"]
+                if mirror_policy:
+                    executed = mirror_door_action(executed)
                 past = torch.cat((past[1:], torch.as_tensor(
-                    status["executed_action"], dtype=past.dtype, device=device,
+                    executed, dtype=past.dtype, device=device,
                 )[None]))
                 angle = float(np.rad2deg(status["task_state"]["door_angle"]))
                 max_angle = max(max_angle, angle)
@@ -433,7 +504,7 @@ def run(args, viewer=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="默认使用参考数据集、种子1000的 best.pt")
-    parser.add_argument("--reference", type=Path, help="默认使用数据集的 ep_000000.h5")
+    parser.add_argument("--reference", type=Path, help="默认优先使用成功的训练回合 ep_000000.h5")
     parser.add_argument("--scene", choices=SCENES, default="door01")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--compile", action="store_true", help="使用 torch.compile 加速世界模型推理")
@@ -446,6 +517,10 @@ if __name__ == "__main__":
     parser.add_argument("--prior-weight", type=float, default=1.2)
     parser.add_argument("--proposal-std", type=float, default=0.04)
     parser.add_argument("--idm-weight", type=float, default=0.5)
+    parser.add_argument("--wrist-only", action="store_true")
+    parser.add_argument("--mirror-policy", action="store_true")
+    parser.add_argument("--door-hand", choices=("left", "right"))
+    parser.add_argument("--wrist-gaze-init", action=argparse.BooleanOptionalAction)
     parser.add_argument("--no-tactile", action="store_true",
                         help="禁用指垫触觉判据，仅靠夹爪开度与开合速度判断抓稳/空夹")
     parser.add_argument("--mask-tactile-input", "--zero-missing-tactile", action="store_true",

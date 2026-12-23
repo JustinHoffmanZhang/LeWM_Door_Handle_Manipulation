@@ -24,9 +24,10 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, default_collate
 
 from door_lewm import (
-    EXPLORE_VERSION, HISTORY, IMAGE_SIZE, KIN_DIM, MODALITIES, PIXEL_MEAN, PIXEL_STD, ROLLOUT,
+    CAMERA_MODES, EXPLORE_VERSION, HISTORY, IMAGE_SIZE, KIN_DIM, MODALITIES, PIXEL_MEAN, PIXEL_STD, ROLLOUT,
     STATE_COLUMNS, STATE_DIM, TASK_DIM, TOTAL_DIM, DoorJEPA, augment_rgb_triplet, build_robot_state,
-    ensure_exploration_cache, episode_progress, normalize_rgb, resize_fixed_crop, resize_wrist,
+    ensure_exploration_cache, episode_progress, mirror_door_action, mirror_robot_state, normalize_rgb,
+    resize_fixed_crop, resize_wrist,
 )
 from door_v1 import (GB, GIB, MULTI_DATA, PROJECT, SCENE_DATA, SCENE_VERSION, VERSION, available_ram,
                      pipeline_lock, records, require_space, setup, storage_options)
@@ -94,6 +95,10 @@ def exploration_rows(root):
                              split=split, scene=scene, success=bool(episode.attrs["success"]),
                              protocol="explore"))
         identity = [EXPLORE_VERSION, int(cache.attrs.get("seed", -1)), rows]
+        door_hand = cache.attrs.get("door_hand", "left")
+        wrist_gaze_init = bool(cache.attrs.get("wrist_gaze_init", False))
+        if door_hand != "left" or wrist_gaze_init:
+            identity.extend((door_hand, wrist_gaze_init))
     return rows, hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
 
 
@@ -128,9 +133,11 @@ def _open_episode(root, row):
         yield file["episodes"][row["group"]] if "group" in row else file
 
 
-def _pixels(episode, frames, fixed):
-    if "crop_pixels" in episode:
-        return episode["crop_pixels" if fixed else "wrist_pixels"][frames]
+def _pixels(episode, frames, fixed, camera_mode="dual"):
+    fixed = fixed and camera_mode != "wrist_only"
+    cached = "crop_pixels" if fixed else "wrist_pixels"
+    if cached in episode:
+        return episode[cached][frames]
     pixels = episode["obs/pixels" if fixed else "obs/pixels_wrist"][frames]
     resize = resize_fixed_crop if fixed else resize_wrist
     return resize(pixels).movedim(-3, -1).mul_(255).round_().to(torch.uint8).contiguous().numpy()
@@ -148,7 +155,9 @@ class _Episode:
     wrist_pixels: np.ndarray | None
 
 
-def _read_episode(root, row, preload, modality="full"):
+def _read_episode(root, row, preload, modality="full", camera_mode="dual"):
+    if camera_mode not in CAMERA_MODES:
+        raise ValueError(f"Unknown camera mode {camera_mode!r}.")
     with _open_episode(root, row) as file:
         action = file["action"][:].astype(np.float32, copy=False)
         if "state" in file:
@@ -172,31 +181,38 @@ def _read_episode(root, row, preload, modality="full"):
         if preload:
             # Bound each worker's temporary raw RGB and float resizing buffers.
             images = []
-            for fixed in (True, False):
+            for fixed in ((False,) if camera_mode == "wrist_only" else (True, False)):
                 image = np.empty((len(state), IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.uint8)
                 for start in range(0, len(image), 32):
                     frames = slice(start, start + 32)
-                    image[frames] = _pixels(file, frames, fixed)
+                    image[frames] = _pixels(file, frames, fixed, camera_mode)
                 images.append(image)
-            crop, wrist = images
-        crop0 = crop[0] if preload else _pixels(file, 0, fixed=True)
-    return _Episode(state, action, expert_mask, episode_progress(action), bool(row["success"]),
+            crop, wrist = images[0], images[-1]
+        crop0 = crop[0] if preload else _pixels(file, 0, fixed=True, camera_mode=camera_mode)
+    return _Episode(state, action, expert_mask, episode_progress(action, expert_mask), bool(row["success"]),
                     crop0, crop, wrist)
 
 
 class Windows:
-    def __init__(self, root, rows, *, preload=False, align=False, modality="full", sim2real_lag=False):
+    def __init__(self, root, rows, *, preload=False, align=False, modality="full", camera_mode="dual",
+                 sim2real_lag=False, mirror_augment=False):
+        if camera_mode not in CAMERA_MODES:
+            raise ValueError(f"Unknown camera mode {camera_mode!r}.")
         self.root = root
         self.rows = rows
+        self.modality = modality
         self.state_dim = MODALITIES[modality]
+        self.camera_mode = camera_mode
+        self.mirror_augment = bool(mirror_augment)
         self.sim2real_lag = sim2real_lag
         self.ends = list(accumulate(map(window_count, rows)))
         if preload:
             with ThreadPoolExecutor(max_workers=8) as pool:
-                self.episodes = list(pool.map(lambda row: _read_episode(root, row, True, modality), rows))
+                self.episodes = list(pool.map(lambda row: _read_episode(root, row, True, modality, camera_mode),
+                                              rows))
         else:
             # Keep compact metadata and sensor streams resident. Read RGB on demand.
-            self.episodes = [_read_episode(root, row, False, modality) for row in rows]
+            self.episodes = [_read_episode(root, row, False, modality, camera_mode) for row in rows]
         self.buckets = [dict() for _ in range(PROGRESS_BUCKETS)]
         self.alignment_episodes = set()
         if align:
@@ -225,13 +241,21 @@ class Windows:
             crop, wrist = episode.crop_pixels[image_frames], episode.wrist_pixels[image_frames]
         else:
             with _open_episode(self.root, self.rows[episode_idx]) as file:
-                crop = _pixels(file, image_frames, fixed=True)
-                wrist = _pixels(file, image_frames, fixed=False)
+                wrist = _pixels(file, image_frames, fixed=False, camera_mode=self.camera_mode)
+                crop = wrist if self.camera_mode == "wrist_only" else _pixels(file, image_frames, fixed=True)
         if image_lag and frames.start < image_lag:
             pad = ((image_lag - frames.start, 0), (0, 0), (0, 0), (0, 0))
-            crop, wrist = np.pad(crop, pad, mode="edge"), np.pad(wrist, pad, mode="edge")
+            wrist = np.pad(wrist, pad, mode="edge")
+            crop = wrist if self.camera_mode == "wrist_only" else np.pad(crop, pad, mode="edge")
         return dict(crop_seq=crop, crop0=episode.crop0, wrist_seq=wrist,
                     state_seq=episode.state[frames], state0=episode.state[0])
+
+    def _mirror_observation(self, observation):
+        for key in ("crop_seq", "crop0", "wrist_seq"):
+            observation[key] = np.ascontiguousarray(observation[key][..., ::-1, :])
+        for key in ("state_seq", "state0"):
+            observation[key] = mirror_robot_state(observation[key], self.modality)
+        return observation
 
     def __getitem__(self, index):
         i, t = self._location(index)
@@ -239,27 +263,34 @@ class Windows:
         actions = slice(t, t + WINDOW - 1)
         lag = 0
         if self.sim2real_lag:
-            draw = torch.rand(()).item()
-            lag = 2 if draw < 0.2 else 1 if draw < 0.7 else 0
-        return dict(**self._observation(i, slice(t, t + WINDOW), image_lag=lag), index=index,
-                    action=episode.action[actions], expert_mask=episode.expert_mask[actions],
-                    success=episode.success)
+            lag = 1 if torch.rand(()).item() < 0.25 else 0
+        observation = self._observation(i, slice(t, t + WINDOW), image_lag=lag)
+        action = episode.action[actions]
+        mirrored = self.mirror_augment and torch.rand(()).item() < 0.5
+        if mirrored:
+            observation = self._mirror_observation(observation)
+            action = mirror_door_action(action)
+        return dict(**observation, index=index, action=action, expert_mask=episode.expert_mask[actions],
+                    success=episode.success, mirrored=mirrored)
 
-    def aligned_batch(self, indices, rng):
-        if len(self.alignment_episodes) < 2:
+    def aligned_batch(self, indices, rng, mirrored=None):
+        if not self.alignment_episodes:
             return None
         queries, weights, references = [], [], []
         for query, index in enumerate(indices.tolist()):
             episode_idx, t = self._location(index)
-            if episode_idx not in self.alignment_episodes:
+            episode = self.episodes[episode_idx]
+            if not episode.success or not bool(episode.expert_mask[t + CURRENT]):
                 continue
-            progress = self.episodes[episode_idx].progress[[t + CURRENT, t + WINDOW - 1]]
+            progress = episode.progress[[t + CURRENT, t + WINDOW - 1]]
             bucket = min(int(progress[0] * PROGRESS_BUCKETS), PROGRESS_BUCKETS - 1)
             for nearby in NEARBY_BUCKETS[bucket]:
                 candidates = self.buckets[nearby]
                 includes_query = episode_idx in candidates
                 if len(candidates) > includes_query:
                     break
+            else:
+                continue
             episode_choices = self.bucket_episodes[nearby]
             choice = rng.integers(len(episode_choices) - includes_query)
             if includes_query and choice >= bisect_left(episode_choices, episode_idx):
@@ -275,8 +306,9 @@ class Windows:
             for key in ("crop_seq", "wrist_seq", "state_seq"):
                 reference[key] = reference[key][inverse]
             queries.append(query)
-            weights.append(np.minimum(progress / 0.25, 1.0) ** 2)
-            references.append(reference)
+            weights.append(0.25 + 0.75 * (np.minimum(progress / 0.25, 1.0) ** 2))
+            references.append(self._mirror_observation(reference)
+                              if mirrored is not None and bool(mirrored[query]) else reference)
         if not references:
             return None
         return torch.tensor(queries), torch.from_numpy(np.stack(weights)), default_collate(references)
@@ -292,9 +324,12 @@ class MixedWindows:
             raise ValueError("Mixed training requires complete windows in both domains.")
         if sim_trainset.state_dim != real_trainset.state_dim:
             raise ValueError("Mixed training requires the same state dimension in both domains.")
+        if sim_trainset.camera_mode != real_trainset.camera_mode:
+            raise ValueError("Mixed training requires the same camera mode in both domains.")
         self.sim, self.real = sim_trainset, real_trainset
         self.rows = self.sim.rows + self.real.rows
         self.state_dim = self.sim.state_dim
+        self.camera_mode = self.sim.camera_mode
         self.seed = seed
         epoch_size = len(self.real) if real_ratio == 1 else len(self.sim)
         self.real_count = round(epoch_size * real_ratio)
@@ -319,15 +354,18 @@ class MixedWindows:
         item = self.sim[source] if source < offset else self.real[source - offset]
         return dict(item, index=index)
 
-    def aligned_batch(self, indices, rng):
+    def aligned_batch(self, indices, rng, mirrored=None):
         source = torch.from_numpy(self.index_map[indices.tolist()])
         offset = len(self.sim)
         paired = []
+        if mirrored is not None:
+            mirrored = torch.as_tensor(mirrored)
         for data, positions, base in ((self.sim, torch.where(source < offset)[0], 0),
                                       (self.real, torch.where(source >= offset)[0], offset)):
             if not positions.numel():
                 continue
-            reference = data.aligned_batch(source[positions] - base, rng)
+            reference = data.aligned_batch(source[positions] - base, rng,
+                                           mirrored=mirrored[positions] if mirrored is not None else None)
             if reference is not None:
                 query, weight, batch = reference
                 paired.append((positions[query], weight, batch))
@@ -363,6 +401,13 @@ def train_stats(data):
         for domain, weight in domains:
             if weight:
                 domain_mean, domain_second = _moments(domain, name, dim)
+                if getattr(domain, "mirror_augment", False):
+                    if name == "state":
+                        domain_mean = 0.5 * (domain_mean + mirror_robot_state(domain_mean, domain.modality))
+                        domain_second = 0.5 * (domain_second + np.abs(
+                            mirror_robot_state(domain_second, domain.modality)))
+                    else:
+                        domain_mean = 0.5 * (domain_mean + mirror_door_action(domain_mean))
                 mean += weight * domain_mean
                 second += weight * domain_second
         std = np.sqrt(np.maximum(second - mean**2, 0)).clip(1e-3)
@@ -388,11 +433,14 @@ def build_model(config=None):
                 MLP(dim, 2048, dim, nn.BatchNorm1d), MLP(dim, 2048, dim, nn.BatchNorm1d))
 
 
-def _model_inputs(batch, stats, training, sim2real=False):
+def _model_inputs(batch, stats, training, sim2real=False, camera_mode="dual"):
     device = stats["state_mean"].device
     rgb = [batch[name].to(device=device, dtype=torch.float32).movedim(-1, -3).div_(255)
            for name in ("crop_seq", "crop0", "wrist_seq")]
-    rgb = augment_rgb_triplet(*rgb, sim2real=sim2real) if training else tuple(map(normalize_rgb, rgb))
+    if training:
+        rgb = augment_rgb_triplet(*rgb, sim2real=sim2real, wrist_only=camera_mode == "wrist_only")
+    else:
+        rgb = tuple(map(normalize_rgb, rgb))
     states = [(batch[name].to(device) - stats["state_mean"]) / stats["state_std"]
               for name in ("state_seq", "state0")]
     if training and sim2real:
@@ -400,9 +448,10 @@ def _model_inputs(batch, stats, training, sim2real=False):
     return (*rgb, *states)
 
 
-def objective(model, reg, batch, stats, reference=None, *, sim2real=False):
+def objective(model, reg, batch, stats, reference=None, *, sim2real=False, camera_mode="dual"):
     device = stats["action_mean"].device
-    crop, crop0, wrist, state, state0 = _model_inputs(batch, stats, model.training, sim2real=sim2real)
+    crop, crop0, wrist, state, state0 = _model_inputs(batch, stats, model.training, sim2real=sim2real,
+                                                   camera_mode=camera_mode)
     actions = batch["action"].to(device)
     z = model.encode_multimodal(crop, crop0, wrist, state, state0).float()
     z_task, z_kin = z.split((TASK_DIM, KIN_DIM), dim=-1)
@@ -436,14 +485,6 @@ def objective(model, reg, batch, stats, reference=None, *, sim2real=False):
         loss_sig = 0.09 * (reg(z_task.transpose(0, 1)) + 0.5 * reg(z_kin.transpose(0, 1)))
         loss_sig = loss_sig + 0.03 * reg(delta.transpose(0, 1))
 
-    loss_align = z.new_zeros(())
-    if reference is not None:
-        query, weight, ref_batch = reference
-        inputs = _model_inputs(ref_batch, stats, model.training, sim2real=sim2real)
-        z_paired = model.encode_multimodal(*inputs)[..., :TASK_DIM].float()
-        z_query = z_task[query.to(device)][:, (CURRENT, WINDOW - 1)]
-        loss_align = ((z_query - z_paired).square().mean(dim=-1) * weight.to(device)).mean(dim=0).sum()
-
     z_start, z_next = z[:, :-1], z[:, 1:]
     u_idm = model.idm_head(torch.cat((z_start, z_next, z_next - z_start), dim=-1)).float()
     u_target = actions.clamp(-0.95, 0.95).atanh()
@@ -461,9 +502,26 @@ def objective(model, reg, batch, stats, reference=None, *, sim2real=False):
         actor_mse = F.mse_loss(u_act.tanh(), action)
         loss_actor = F.smooth_l1_loss(u_act, target) + actor_mse + 1e-4 * u_act.square().mean()
 
-    loss = loss_pred + loss_sig + 0.5 * loss_align + 0.25 * loss_idm + 0.5 * loss_actor
+    loss_align = loss_actor_paired = z.new_zeros(())
+    if reference is not None:
+        query, weight, ref_batch = reference
+        query = query.to(device)
+        inputs = _model_inputs(ref_batch, stats, model.training, sim2real=sim2real, camera_mode=camera_mode)
+        z_paired = model.encode_multimodal(*inputs)[..., :TASK_DIM].float()
+        z_query = z_task[query][:, (CURRENT, WINDOW - 1)]
+        loss_align = ((z_query - z_paired).square().mean(dim=-1) * weight.to(device)).mean(dim=0).sum()
+
+        paired_rows = torch.where(torch.isin(query, eligible))[0]
+        if paired_rows.numel():
+            paired_query = query[paired_rows]
+            u_paired = model.propose_pre_tanh(z[paired_query, CURRENT], z_paired[paired_rows, 1].detach()).float()
+            loss_actor_paired = (F.smooth_l1_loss(u_paired, u_target[paired_query, CURRENT])
+                                 + F.mse_loss(u_paired.tanh(), actions[paired_query, CURRENT]))
+
+    loss = loss_pred + loss_sig + 0.5 * loss_align + 0.25 * loss_idm + 0.5 * loss_actor + 0.25 * loss_actor_paired
     return dict(loss=loss, prediction_mse=task_mse, full_rollout_mse=full_mse,
                 actor_mse=actor_mse, idm_mse=idm_mse, sigreg_loss=loss_sig,
+                loss_actor=loss_actor, loss_actor_paired=loss_actor_paired,
                 actor_windows=eligible.numel())
 
 
@@ -649,6 +707,8 @@ def fit(args, datasets, device, batch, run, signature, exploration):
     torch.manual_seed(args.seed)
     settings = dict(
         modality=args.modality, state_dim=MODALITIES[args.modality], sim2real=args.sim2real,
+        camera_mode=args.camera_mode, mirror_augment=args.mirror_augment,
+        success_only=bool(getattr(args, "success_only", False)),
         lr=args.lr, pretrained=str(args.pretrained.resolve()) if args.pretrained else None,
         real_data=str(args.real_data.resolve()) if args.real_data else None,
         real_ratio=args.real_ratio if args.real_data else None,
@@ -673,7 +733,8 @@ def fit(args, datasets, device, batch, run, signature, exploration):
         saved_config = state["config"]
         if saved_config["exploration"] != exploration:
             raise ValueError("The exploration cache differs from the one recorded in this checkpoint.")
-        legacy = dict(modality="full", state_dim=STATE_DIM, sim2real=False, lr=3e-4, validation_domain="sim")
+        legacy = dict(modality="full", state_dim=STATE_DIM, sim2real=False, lr=3e-4, validation_domain="sim",
+                      camera_mode="dual", mirror_augment=False, success_only=False)
         changed = [key for key, value in settings.items() if saved_config.get(key, legacy.get(key)) != value]
         if saved_config["dataset"] != signature or changed:
             fields = ", ".join(changed or ["dataset"])
@@ -701,15 +762,18 @@ def fit(args, datasets, device, batch, run, signature, exploration):
         print(f"从第 {start} 个完整 epoch 恢复 | {resume}")
     else:
         start = 0
+        normalization = train_stats(trainset) if args.mirror_augment or pretrained_stats is None else pretrained_stats
+        camera = ("obs/pixels_wrist+proprio" if args.camera_mode == "wrist_only"
+                  else "obs/pixels+obs/pixels_wrist+proprio_tactile")
         config = dict(
             version=3, dataset=signature, exploration=exploration, history=HISTORY,
             rollout=ROLLOUT, image_size=IMAGE_SIZE, task_dim=TASK_DIM, kin_dim=KIN_DIM,
             total_dim=TOTAL_DIM, action_dim=7,
-            camera="obs/pixels+obs/pixels_wrist+proprio_tactile",
+            camera=camera,
             pixel_mean=PIXEL_MEAN, pixel_std=PIXEL_STD, seed=args.seed,
             episodes={key: len(data.rows) for key, data in datasets.items()},
             windows={key: len(data) for key, data in datasets.items()},
-            **settings, **(pretrained_stats if pretrained_stats is not None else train_stats(trainset)),
+            **settings, **normalization,
         )
         if any("scene" in row for row in trainset.rows):
             config["scenes"] = {key: sorted({row["scene"] for row in data.rows if "scene" in row})
@@ -731,10 +795,11 @@ def fit(args, datasets, device, batch, run, signature, exploration):
         for step, inputs in enumerate(loader, start=1):
             if available_ram() < GIB:
                 raise ValueError("可用内存低于 1 GiB，已暂停训练。")
-            paired = trainset.aligned_batch(inputs["index"], rng)
+            paired = trainset.aligned_batch(inputs["index"], rng, mirrored=inputs.get("mirrored"))
             opt.zero_grad(set_to_none=True)
             with _autocast(stats["state_mean"].device):
-                loss = objective(model, reg, inputs, stats, paired, sim2real=args.sim2real)["loss"]
+                loss = objective(model, reg, inputs, stats, paired, sim2real=args.sim2real,
+                                 camera_mode=trainset.camera_mode)["loss"]
             if not torch.isfinite(loss):
                 raise ValueError("训练损失非有限。")
             loss.backward()
@@ -797,6 +862,8 @@ def train(args):
         run_name += f"-{args.modality}"
     if args.pretrained or args.real_data:
         run_name += "-finetune"
+    if args.camera_mode != "dual":
+        run_name += f"-{args.camera_mode}"
     run = args.finetune_out if args.finetune_out is not None else args.out / "full" / run_name
     if args.pretrained and args.pretrained.resolve().parent == run.resolve():
         raise ValueError("--finetune-out must be separate from the pretrained checkpoint directory.")
@@ -817,21 +884,37 @@ def train(args):
         raise ValueError("测试集需要至少一个完整窗口，请先运行 ./create_dataset.sh。")
     if not args.plan and not args.no_explore_cache:
         require_space(args, 2 * GB)
-        ensure_exploration_cache(args.out, workers=args.explore_workers)
+        explore_options = {}
+        if getattr(args, "jaka_preset", False) or args.out.name == "door_jaka_v1":
+            explore_options.update(door_hand="right", wrist_gaze_init=True)
+        ensure_exploration_cache(args.out, workers=args.explore_workers, **explore_options)
     extra_rows, exploration = exploration_rows(args.out)
     for row in extra_rows:
         splits[row["split"]].append(row)
 
-    counts = {split: (len(group), sum(map(window_count, group))) for split, group in splits.items()}
-    print("轨迹与窗口数", counts)
     real_splits = {}
     if args.real_data:
         real_rows = load_real_rows(args.real_data)
         real_splits = {split: [row for row in real_rows if row["split"] == split] for split in ("train", "val")}
+
+    success_only = getattr(args, "success_only", False)
+    if success_only:
+        for domain_splits in (splits, real_splits):
+            for split in ("train", "val"):
+                if split in domain_splits:
+                    # HDF5 success attributes can be NumPy booleans.
+                    domain_splits[split] = [row for row in domain_splits[split] if bool(row["success"])]
+
+    counts = {split: (len(group), sum(map(window_count, group))) for split, group in splits.items()}
+    print("轨迹与窗口数", counts)
+    if success_only and counts["train"][1] == 0:
+        raise ValueError("--success-only requires at least one complete window in a successful training episode.")
+    if real_splits:
         real_counts = {split: (len(group), sum(map(window_count, group))) for split, group in real_splits.items()}
         print("真机轨迹与窗口数", real_counts)
         if any(windows == 0 for _, windows in real_counts.values()):
-            raise ValueError(f"{args.real_data / 'episodes'} needs complete real train and validation windows.")
+            source = " from successful episodes (--success-only)" if success_only else ""
+            raise ValueError(f"{args.real_data / 'episodes'} needs complete real train and validation windows{source}.")
     ram = available_ram()
     device, batch = resources(args, ram)
     if args.plan:
@@ -843,16 +926,20 @@ def train(args):
     preload = ram >= 20 * GIB
     threads = min(4, torch.get_num_threads())
     torch.set_num_threads(1 if preload else threads)
-    print("预加载两路 RGB 轨迹到 RAM" if preload else "按需从 HDF5 读取两路 RGB", flush=True)
+    print("预加载 RGB 轨迹到 RAM" if preload else "按需从 HDF5 读取 RGB", flush=True)
     try:
         datasets = {split: Windows(args.out, group, preload=preload, align=split == "train",
-                                   modality=args.modality, sim2real_lag=args.sim2real and split == "train")
+                                   modality=args.modality, camera_mode=args.camera_mode,
+                                   sim2real_lag=args.sim2real and split == "train",
+                                   mirror_augment=args.mirror_augment and split == "train")
                     for split, group in splits.items() if counts[split][1] and (split != "val" or not args.real_data)}
         if real_splits:
             real_trainset = Windows(args.real_data, real_splits["train"], preload=preload, align=True,
-                                    modality=args.modality, sim2real_lag=args.sim2real)
+                                    modality=args.modality, camera_mode=args.camera_mode,
+                                    sim2real_lag=args.sim2real, mirror_augment=args.mirror_augment)
             datasets["train"] = MixedWindows(datasets["train"], real_trainset, args.real_ratio, seed=args.seed)
-            datasets["val"] = Windows(args.real_data, real_splits["val"], preload=preload, modality=args.modality)
+            datasets["val"] = Windows(args.real_data, real_splits["val"], preload=preload,
+                                      modality=args.modality, camera_mode=args.camera_mode)
     finally:
         torch.set_num_threads(threads)
     run.mkdir(parents=True, exist_ok=True)
@@ -880,6 +967,9 @@ def main():
     parser.add_argument("--batch-size", type=int, help="训练批量上限")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--modality", choices=tuple(MODALITIES), default="full")
+    parser.add_argument("--camera-mode", choices=CAMERA_MODES, default="dual")
+    parser.add_argument("--mirror-augment", action="store_true")
+    parser.add_argument("--success-only", action="store_true", help="仅使用成功回合进行训练与验证，避免失败轨迹导致潜在空间分裂")
     parser.add_argument("--sim2real", action="store_true",
                         help="启用相机标定微扰、高光噪声、1-2步图像延迟和传感器噪声增强")
     parser.add_argument("--lr", type=float, default=None)
@@ -903,7 +993,7 @@ def main():
         parser.error("--lr 必须为有限正数。")
     if not 0 <= args.real_ratio <= 1:
         parser.error("--real-ratio 必须在 [0, 1] 内。")
-    if (not args.multi_handle and not args.legacy
+    if (not args.multi_handle and not args.legacy and not getattr(args, "jaka_preset", False)
             and not any((SCENE_DATA / "episodes").glob("ep_*.h5"))
             and any((MULTI_DATA / "episodes").glob("ep_*.h5"))):
         args.multi_handle = True

@@ -3,7 +3,7 @@
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 
 import numpy as np
@@ -209,9 +209,12 @@ class TimestampedSensorBuffer:
     Missing wrench, fingerpad, and IMU readings are represented by zero vectors.
     """
 
-    def __init__(self, maxlen: int = 64):
+    def __init__(self, maxlen: int = 64, *, require_fixed_rgb: bool = True):
         if maxlen < 1:
             raise ValueError("maxlen must be positive")
+        if not isinstance(require_fixed_rgb, (bool, np.bool_)):
+            raise ValueError("require_fixed_rgb must be a boolean")
+        self.require_fixed_rgb = bool(require_fixed_rgb)
         self._fixed = deque(maxlen=maxlen)
         self._wrist = deque(maxlen=maxlen)
         self._robot = deque(maxlen=maxlen)
@@ -264,22 +267,32 @@ class TimestampedSensorBuffer:
         """Pair the newest robot state with the closest frame from each camera."""
         _validate_skew(max_skew_s)
         with self._lock:
-            if not self._robot or not self._fixed or not self._wrist:
+            if self.require_fixed_rgb and (not self._robot or not self._fixed or not self._wrist):
                 raise TimeoutError("Robot state and both RGB streams must have data")
+            if not self._robot or not self._wrist:
+                raise TimeoutError("Robot state and wrist RGB stream must have data")
             state = max(reversed(self._robot), key=lambda entry: entry["time_s"])
             state_ts = state["time_s"]
-            fixed = min(reversed(self._fixed), key=lambda frame: abs(frame[0] - state_ts))
+            fixed = min(reversed(self._fixed), key=lambda frame: abs(frame[0] - state_ts),
+                        default=None)
             wrist = min(reversed(self._wrist), key=lambda frame: abs(frame[0] - state_ts))
 
         sample = {key: value.copy() if isinstance(value, np.ndarray) else value
                   for key, value in state.items()}
         for frame, suffix, camera in ((fixed, "", "fixed"), (wrist, "_wrist", "wrist")):
+            if frame is None:
+                continue
             timestamp_s, image, depth = frame
             if abs(timestamp_s - state_ts) > max_skew_s:
                 raise ValueError(f"{camera} RGB timestamp exceeds max_skew_s")
             sample["pixels" + suffix] = image.copy()
             if depth is not None:
                 sample["depth_m" + suffix] = depth.copy()
+        if fixed is None:
+            sample["pixels"] = sample["pixels_wrist"].copy()
+            if "depth_m_wrist" in sample:
+                sample["depth_m"] = sample["depth_m_wrist"].copy()
+            sample["wrist_only"] = True
         return sample
 
 
@@ -382,7 +395,8 @@ class RealRobotAdapter(DoorRobotAdapter):
 
     def __init__(self, sensor_buffer: TimestampedSensorBuffer,
                  safety: SafetyConfig | SafetyGuard | None = None, control_hz: float = 20.0,
-                 max_skew_s: float = 0.08, abort_on_trip: bool = True):
+                 max_skew_s: float = 0.08, abort_on_trip: bool = True, *,
+                 sleep_fn=None, clock_fn=None):
         if not np.isfinite(control_hz) or control_hz <= 0:
             raise ValueError("control_hz must be finite and positive")
         _validate_skew(max_skew_s)
@@ -392,6 +406,8 @@ class RealRobotAdapter(DoorRobotAdapter):
         self.max_skew_s = float(max_skew_s)
         self.abort_on_trip = abort_on_trip
         self._period_s = 1.0 / self.control_hz
+        self._sleep_fn = sleep_fn if sleep_fn is not None else lambda duration: time.sleep(duration)
+        self._clock_fn = clock_fn if clock_fn is not None else lambda: time.monotonic()
         self._cycle_started_s = None
         self._plan_started_s = None
         self._abort_reason = None
@@ -440,13 +456,13 @@ class RealRobotAdapter(DoorRobotAdapter):
         self._abort_reason = reason if self.abort_on_trip else None
         if self._abort_reason is not None:
             self._dispatch(self.guard.safe_hold_action())
-        self._cycle_started_s = self._plan_started_s = time.monotonic()
+        self._cycle_started_s = self._plan_started_s = self._clock_fn()
         return processed
 
     def step(self, action_7d) -> tuple[dict, bool, dict]:
         if self._plan_started_s is None:
             raise RuntimeError("Reset the robot before stepping")
-        entered_s = time.monotonic()
+        entered_s = self._clock_fn()
         self.guard.record_plan_time((entered_s - self._plan_started_s) * 1000.0)
 
         pre_obs = self._read_observation()
@@ -459,9 +475,9 @@ class RealRobotAdapter(DoorRobotAdapter):
             executed = self.guard.filter_action(action_7d, current_obs=processed)
         self._dispatch(executed)
 
-        remaining_s = self._cycle_started_s + self._period_s - time.monotonic()
+        remaining_s = self._cycle_started_s + self._period_s - self._clock_fn()
         if remaining_s > 0:
-            time.sleep(remaining_s)
+            self._sleep_fn(remaining_s)
 
         post_obs = self._read_observation()
         processed, post_reason = self._process_new_observation(post_obs)
@@ -474,7 +490,7 @@ class RealRobotAdapter(DoorRobotAdapter):
 
         status = {"safety": _safety_status(self.guard, reason is not None, reason),
                   "executed_action": executed}
-        self._cycle_started_s = self._plan_started_s = time.monotonic()
+        self._cycle_started_s = self._plan_started_s = self._clock_fn()
         return processed, self._abort_reason is not None, status
 
     def close(self) -> None:
@@ -505,3 +521,74 @@ class RealRobotAdapter(DoorRobotAdapter):
     @abstractmethod
     def _disconnect(self) -> None:
         """Stop hardware command streaming and release the SDK or ROS resources."""
+
+
+class MirrorDoorAdapter(DoorRobotAdapter):
+    """Present a physical right-handle door in the canonical left-handle frame."""
+
+    def __init__(self, adapter: DoorRobotAdapter):
+        self.adapter = adapter
+
+    @property
+    def paces_step(self) -> bool:
+        return (isinstance(self.adapter, RealRobotAdapter) or hasattr(self.adapter, "_period_s")
+                or bool(getattr(self.adapter, "paces_step", False)))
+
+    @staticmethod
+    def mirror_safety_config(config: SafetyConfig | None = None) -> SafetyConfig:
+        cfg = SafetyConfig() if config is None else config
+        low, high = cfg.eef_min_xyz, cfg.eef_max_xyz
+        return replace(cfg, eef_min_xyz=(-high[0], low[1], low[2]),
+                       eef_max_xyz=(-low[0], high[1], high[2]))
+
+    @staticmethod
+    def _reflect_observation(obs: dict) -> dict:
+        reflected = dict(obs)
+        for key in _CAMERA_KEYS:
+            if obs.get(key) is not None:
+                reflected[key] = np.ascontiguousarray(obs[key][:, ::-1, ...])
+        if obs.get("proprio") is not None:
+            proprio = np.array(obs["proprio"], dtype=np.float32, copy=True)
+            if proprio.shape == (9,):
+                proprio[[0, 4, 5]] *= -1
+            elif proprio.shape == (23,):
+                proprio[[0, 2, 4, 6, 7, 9, 11, 13, 14, 18, 19]] *= -1
+            reflected["proprio"] = proprio
+        if obs.get("fingerpad_normal_force") is not None:
+            reflected["fingerpad_normal_force"] = np.array(
+                obs["fingerpad_normal_force"][::-1], dtype=np.float32, copy=True, order="C"
+            )
+        if obs.get("wrist_wrench") is not None:
+            wrench = np.array(obs["wrist_wrench"], dtype=np.float32, copy=True)
+            wrench[[0, 4, 5]] *= -1
+            reflected["wrist_wrench"] = wrench
+        return reflected
+
+    @staticmethod
+    def _reflect_action(action_7d) -> np.ndarray:
+        error = "Expected a finite real action of shape (7,)"
+        try:
+            action = np.asarray(action_7d)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(error) from exc
+        if action.shape != (7,) or action.dtype.kind not in "iuf":
+            raise ValueError(error)
+        with np.errstate(over="ignore", invalid="ignore"):
+            action = action.astype(np.float32)
+        if not np.isfinite(action).all():
+            raise ValueError(error)
+        action[[0, 4, 5]] *= -1
+        return action
+
+    def reset(self) -> dict:
+        return self._reflect_observation(self.adapter.reset())
+
+    def step(self, action_7d) -> tuple[dict, bool, dict]:
+        obs, done, status = self.adapter.step(self._reflect_action(action_7d))
+        status = dict(status)
+        if status.get("executed_action") is not None:
+            status["executed_action"] = self._reflect_action(status["executed_action"])
+        return self._reflect_observation(obs), done, status
+
+    def close(self) -> None:
+        self.adapter.close()

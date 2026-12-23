@@ -5,11 +5,15 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
-from robot_hal import RealRobotAdapter, SafetyConfig, SafetyGuard, SimDoorAdapter, TimestampedSensorBuffer
+from robot_hal import (
+    DoorRobotAdapter, MirrorDoorAdapter, RealRobotAdapter, SafetyConfig, SafetyGuard,
+    SimDoorAdapter, TimestampedSensorBuffer,
+)
 
 
 def proprio_at(xyz=(0.0, 0.0, 1.0)):
@@ -213,6 +217,69 @@ class SafetyGuardTests(unittest.TestCase):
 
 
 class TimestampedSensorBufferTests(unittest.TestCase):
+    def test_wrist_only_pairs_newest_state_and_copies_both_views(self):
+        rgb = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
+        depth = np.arange(8, dtype=np.float32).reshape(2, 4)
+        for with_depth in (False, True):
+            with self.subTest(with_depth=with_depth):
+                buffer = TimestampedSensorBuffer(require_fixed_rgb=np.bool_(False))
+                self.assertIs(buffer.require_fixed_rgb, False)
+                buffer.push_robot_state(5.0, proprio_at())
+                buffer.push_robot_state(4.0, proprio_at())
+                buffer.push_wrist_rgb(5.02, rgb, depth if with_depth else None)
+                buffer.push_wrist_rgb(5.07, rgb + 1)
+                sample = buffer.latest_aligned(max_skew_s=0.03)
+                self.assertEqual(sample["time_s"], 5.0)
+                self.assertIs(sample["wrist_only"], True)
+                np.testing.assert_array_equal(sample["pixels"], rgb)
+                np.testing.assert_array_equal(sample["pixels_wrist"], rgb)
+                sample["pixels"].fill(0)
+                np.testing.assert_array_equal(sample["pixels_wrist"], rgb)
+                if with_depth:
+                    np.testing.assert_array_equal(sample["depth_m"], depth)
+                    sample["depth_m"].fill(0)
+                    np.testing.assert_array_equal(sample["depth_m_wrist"], depth)
+                else:
+                    self.assertNotIn("depth_m", sample)
+                    self.assertNotIn("depth_m_wrist", sample)
+                np.testing.assert_array_equal(buffer.latest_aligned()["pixels"], rgb)
+
+    def test_wrist_only_missing_streams_and_skew_rejection(self):
+        for value in (None, 0, 1, "false"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be a boolean"):
+                TimestampedSensorBuffer(require_fixed_rgb=value)
+        rgb = np.zeros((2, 2, 3), dtype=np.uint8)
+        for missing in ("robot", "wrist"):
+            with self.subTest(missing=missing):
+                buffer = TimestampedSensorBuffer(require_fixed_rgb=False)
+                if missing == "robot":
+                    buffer.push_wrist_rgb(1.0, rgb)
+                else:
+                    buffer.push_robot_state(1.0, proprio_at())
+                with self.assertRaisesRegex(TimeoutError, "^Robot state and wrist RGB stream must have data$"):
+                    buffer.latest_aligned()
+        buffer.push_wrist_rgb(1.25, rgb)
+        with self.assertRaisesRegex(ValueError, "^wrist RGB timestamp exceeds max_skew_s$"):
+            buffer.latest_aligned(max_skew_s=0.2)
+        self.assertTrue(buffer.latest_aligned(max_skew_s=0.25)["wrist_only"])
+
+    def test_optional_fixed_stream_uses_normal_pairing_and_checks_its_skew(self):
+        buffer = TimestampedSensorBuffer(require_fixed_rgb=False)
+        wrist = np.full((2, 2, 3), 2, dtype=np.uint8)
+        fixed = np.full_like(wrist, 1)
+        buffer.push_robot_state(1.0, proprio_at())
+        buffer.push_wrist_rgb(1.0, wrist, np.ones((2, 2)))
+        buffer.push_fixed_rgb(0.75, fixed)
+        with self.assertRaisesRegex(ValueError, "^fixed RGB timestamp exceeds max_skew_s$"):
+            buffer.latest_aligned()
+        buffer.push_fixed_rgb(1.01, fixed)
+        sample = buffer.latest_aligned()
+        np.testing.assert_array_equal(sample["pixels"], fixed)
+        np.testing.assert_array_equal(sample["pixels_wrist"], wrist)
+        self.assertNotIn("wrist_only", sample)
+        self.assertNotIn("depth_m", sample)
+        self.assertIn("depth_m_wrist", sample)
+
     def test_compact_proprio_is_copied_and_aligned(self):
         buffer = TimestampedSensorBuffer()
         frame = np.zeros((2, 2, 3), dtype=np.uint8)
@@ -451,6 +518,105 @@ class DummyRealRobot(RealRobotAdapter):
 
     def _disconnect(self):
         self.disconnect_calls += 1
+
+
+class MirrorDoorAdapterTests(unittest.TestCase):
+    def test_observation_reflection_and_involution(self):
+        position = np.array([0.23, -0.11, 0.94], dtype=np.float32)
+        quat = Rotation.from_euler("xyz", [0.4, -0.2, 0.6]).as_quat().astype(np.float32)
+        compact = np.r_[position, quat, np.array([0.035, -0.02], dtype=np.float32)]
+        rgb = np.arange(30, dtype=np.uint8).reshape(2, 5, 3)
+        depth = np.arange(10, dtype=np.float32).reshape(2, 5)
+        reflection = np.diag([-1, 1, 1])
+        for proprio in (compact, np.r_[np.arange(1, 15, dtype=np.float32), compact]):
+            with self.subTest(size=proprio.size):
+                obs = dict(proprio=proprio, pixels=rgb, pixels_wrist=rgb + 1, depth_m=depth,
+                           depth_m_wrist=depth + 1, wrist_wrench=np.arange(1, 7),
+                           fingerpad_normal_force=np.array([4., 8.]), wrist_only=True)
+                original = {key: value.copy() for key, value in obs.items() if isinstance(value, np.ndarray)}
+                physical = Mock(spec=DoorRobotAdapter)
+                physical.reset.return_value = obs
+                mirror = MirrorDoorAdapter(physical)
+                actual = mirror.reset()
+                self.assertIsNot(actual, obs)
+                self.assertIs(actual["wrist_only"], True)
+                for key in ("pixels", "pixels_wrist", "depth_m", "depth_m_wrist"):
+                    np.testing.assert_array_equal(actual[key], obs[key][:, ::-1])
+                    self.assertTrue(actual[key].flags.c_contiguous)
+                self.assertEqual(actual["proprio"].dtype, np.float32)
+                np.testing.assert_array_equal(actual["proprio"][-9:-6], reflection @ position)
+                np.testing.assert_allclose(
+                    Rotation.from_quat(actual["proprio"][-6:-2]).as_matrix(),
+                    reflection @ Rotation.from_quat(quat).as_matrix() @ reflection,
+                )
+                np.testing.assert_array_equal(actual["proprio"][-2:], compact[-2:])
+                if proprio.size == 23:
+                    signs = np.tile([-1, 1, -1, 1, -1, 1, -1], 2)
+                    np.testing.assert_array_equal(actual["proprio"][:14], signs * proprio[:14])
+                np.testing.assert_array_equal(actual["wrist_wrench"], [-1, 2, 3, 4, -5, -6])
+                np.testing.assert_array_equal(actual["fingerpad_normal_force"], [8, 4])
+                for key in ("fingerpad_normal_force", "wrist_wrench"):
+                    self.assertEqual(actual[key].dtype, np.float32)
+                    self.assertTrue(actual[key].flags.c_contiguous)
+                twice = MirrorDoorAdapter(mirror).reset()
+                for key, value in original.items():
+                    np.testing.assert_array_equal(obs[key], value)
+                    np.testing.assert_array_equal(twice[key], value)
+
+    def test_step_reflects_action_and_preserves_inner_status(self):
+        obs = {"pixels": None, "depth_m_wrist": None, "wrist_wrench": None}
+        action = np.array([0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -1.0], dtype=np.float32)
+        expected_physical = action * np.array([-1, 1, 1, 1, -1, -1, 1], dtype=np.float32)
+        original_status = {"executed_action": expected_physical, "extra": "value"}
+        physical = Mock(spec=DoorRobotAdapter)
+        physical.step.return_value = obs, True, original_status
+        adapter = MirrorDoorAdapter(physical)
+        reflected_obs, done, status = adapter.step(action)
+        self.assertEqual(reflected_obs, obs)
+        self.assertTrue(done)
+        self.assertEqual(status["extra"], "value")
+        np.testing.assert_array_equal(physical.step.call_args.args[0], expected_physical)
+        np.testing.assert_array_equal(status["executed_action"], action)
+        self.assertEqual(status["executed_action"].dtype, np.float32)
+        self.assertIs(original_status["executed_action"], expected_physical)
+        self.assertFalse(adapter.paces_step)
+        adapter.close()
+        physical.close.assert_called_once_with()
+
+    def test_rejects_invalid_actions_before_forwarding(self):
+        physical = Mock(spec=DoorRobotAdapter)
+        adapter = MirrorDoorAdapter(physical)
+        for action in (None, [[0] * 7], [0] * 6, [float("nan")] * 7, [float("inf")] * 7,
+                       [0j] * 7, ["0"] * 7, [[0], 1, 2, 3, 4, 5, 6]):
+            with self.subTest(action=action), self.assertRaisesRegex(
+                ValueError, r"^Expected a finite real action of shape \(7,\)$",
+            ):
+                adapter.step(action)
+        physical.step.assert_not_called()
+
+    def test_mirrored_safety_clamp_reports_canonical_action_and_pacing(self):
+        config = SafetyConfig(eef_min_xyz=(-0.6, -0.4, 0.7), eef_max_xyz=(0.25, 0.3, 1.3),
+                              max_trans_norm=0.4, max_rot_norm=0.3, max_action_delta=0.5,
+                              max_force_n=35, max_torque_nm=8, deadline_ms=55, tare_wrench=True)
+        mirrored = MirrorDoorAdapter.mirror_safety_config(config)
+        self.assertEqual(mirrored.eef_min_xyz, (-0.25, -0.4, 0.7))
+        self.assertEqual(mirrored.eef_max_xyz, (0.6, 0.3, 1.3))
+        self.assertEqual(MirrorDoorAdapter.mirror_safety_config(mirrored), config)
+        self.assertEqual(MirrorDoorAdapter.mirror_safety_config(),
+                         MirrorDoorAdapter.mirror_safety_config(SafetyConfig()))
+
+        physical = DummyRealRobot(TimestampedSensorBuffer(), safety=mirrored)
+        adapter = MirrorDoorAdapter(physical)
+        self.assertTrue(adapter.paces_step)
+        self.assertTrue(MirrorDoorAdapter(adapter).paces_step)
+        with patch("robot_hal.time.sleep"):
+            adapter.reset()
+            physical.publish(0.01, xyz=(-0.25, 0.0, 1.0))
+            _, done, status = adapter.step([1.0, 1.0, 0.0, 0.0, 0.8, 0.0, 0.5])
+        self.assertFalse(done)
+        np.testing.assert_allclose(physical.commands[-1], [0, 0.4, 0, 0, -0.3, 0, 0.5])
+        np.testing.assert_allclose(status["executed_action"], [0, 0.4, 0, 0, 0.3, 0, 0.5])
+        self.assertEqual(status["safety"]["summary"]["clamped_steps"], 1)
 
 
 class RealRobotAdapterTests(unittest.TestCase):
