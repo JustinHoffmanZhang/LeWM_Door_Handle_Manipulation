@@ -1,0 +1,439 @@
+{
+  "run_id": "e81c4b434742817d-v3-s1000-4ebf4aac",
+  "config": {
+    "version": 3,
+    "dataset": "e81c4b434742817d",
+    "exploration": "8730ee76be19b907",
+    "history": 3,
+    "rollout": 5,
+    "image_size": 112,
+    "task_dim": 192,
+    "kin_dim": 64,
+    "total_dim": 256,
+    "action_dim": 7,
+    "camera": "obs/pixels_wrist+proprio",
+    "pixel_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "pixel_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "seed": 1000,
+    "episodes": {
+      "train": 384,
+      "val": 125,
+      "test": 160
+    },
+    "windows": {
+      "train": 76161,
+      "val": 24585,
+      "test": 37908
+    },
+    "modality": "eef_only",
+    "state_dim": 11,
+    "sim2real": true,
+    "camera_mode": "wrist_only",
+    "mirror_augment": false,
+    "success_only": true,
+    "lr": 0.00025,
+    "pretrained": "/home/zyj/projects/LeWM_Door_Handle/LeWM_Door_Handle_Manipulation/outputs/door_handles_v2/full/5999d98061bdeb36-v3-s1000/best.pt",
+    "real_data": null,
+    "real_ratio": null,
+    "validation_domain": "sim",
+    "action_mean": [
+      0.015888173133134842,
+      0.019650904461741447,
+      -0.10054239630699158,
+      -0.0181591659784317,
+      0.03186574578285217,
+      -0.033900514245033264,
+      -0.16619721055030823
+    ],
+    "action_std": [
+      0.3884681463241577,
+      0.4820692241191864,
+      0.2954457104206085,
+      0.08778901398181915,
+      0.1364794820547104,
+      0.1695786416530609,
+      0.982471227645874
+    ],
+    "state_mean": [
+      -0.2689625918865204,
+      -0.23218607902526855,
+      1.0766125917434692,
+      -0.11462931334972382,
+      0.4408709406852722,
+      -0.8670200705528259,
+      0.9194573760032654,
+      0.03188594803214073,
+      -0.1363823562860489,
+      0.057772066444158554,
+      0.00027163708000443876
+    ],
+    "state_std": [
+      0.05038003250956535,
+      0.08358679711818695,
+      0.04757888987660408,
+      0.1706055998802185,
+      0.08168956637382507,
+      0.070638507604599,
+      0.13191017508506775,
+      0.2474333643913269,
+      0.23739808797836304,
+      0.02417747490108013,
+      0.03194691985845566
+    ],
+    "scenes": {
+      "train": [
+        "door01",
+        "door02",
+        "door03",
+        "door04",
+        "door05",
+        "door06"
+      ],
+      "val": [
+        "door07",
+        "door08"
+      ],
+      "test": [
+        "door09",
+        "door10"
+      ]
+    }
+  },
+  "epoch": 15,
+  "best_epoch": 8,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.8815129147141476,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.5358019920209571,
+        "prediction_mse": 0.016932091680888557,
+        "full_rollout_mse": 0.014905691433994174,
+        "actor_mse": 0.011687748879307304,
+        "idm_mse": 0.009689266388019471,
+        "sigreg_loss": 0.49229825049584197,
+        "windows": 24585,
+        "control_metric": 0.025198282717547076
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.12857437133789,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.5529662323591894,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.4731564764469068,
+        "prediction_mse": 0.015091248043752769,
+        "full_rollout_mse": 0.012842557227054529,
+        "actor_mse": 0.009155826560685013,
+        "idm_mse": 0.007192435020113806,
+        "sigreg_loss": 0.43704764448471467,
+        "windows": 24585,
+        "control_metric": 0.02146727007912373
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.279926300048828,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.5030154943330403,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.45228655765835823,
+        "prediction_mse": 0.015011570345362634,
+        "full_rollout_mse": 0.012640782366269048,
+        "actor_mse": 0.008126328890587653,
+        "idm_mse": 0.006647090099256456,
+        "sigreg_loss": 0.4175554185245055,
+        "windows": 24585,
+        "control_metric": 0.020736507315470575
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.286861419677734,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.47800216604596407,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.4358898103085625,
+        "prediction_mse": 0.0133707615156132,
+        "full_rollout_mse": 0.011255004783822967,
+        "actor_mse": 0.007479736902566261,
+        "idm_mse": 0.0060580167779234915,
+        "sigreg_loss": 0.4041771157760797,
+        "windows": 24585,
+        "control_metric": 0.0186251341613772
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.299396514892578,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.46060308030456765,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.4228772918577235,
+        "prediction_mse": 0.015198086551868845,
+        "full_rollout_mse": 0.012642847419312408,
+        "actor_mse": 0.007368376517396906,
+        "idm_mse": 0.005681238003500914,
+        "sigreg_loss": 0.38934723094078444,
+        "windows": 24585,
+        "control_metric": 0.020302584311442527
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.320262908935547,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.4449092562072153,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.4105091353354474,
+        "prediction_mse": 0.01396588842852925,
+        "full_rollout_mse": 0.011640785752102591,
+        "actor_mse": 0.007092629916521467,
+        "idm_mse": 0.005430922179448973,
+        "sigreg_loss": 0.3787662456360245,
+        "windows": 24585,
+        "control_metric": 0.018869933931652226
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.320262908935547,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.4333888007253395,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.4043739265764732,
+        "prediction_mse": 0.012516732445111332,
+        "full_rollout_mse": 0.010428057764182373,
+        "actor_mse": 0.007084691647720114,
+        "idm_mse": 0.005367025830084979,
+        "sigreg_loss": 0.37452061274004633,
+        "windows": 24585,
+        "control_metric": 0.017400834726492637
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.32094955444336,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.42375515528948976,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.400796342625811,
+        "prediction_mse": 0.01235290770308138,
+        "full_rollout_mse": 0.010219912298246446,
+        "actor_mse": 0.006627207389997938,
+        "idm_mse": 0.005204873975576219,
+        "sigreg_loss": 0.3723687676835986,
+        "windows": 24585,
+        "control_metric": 0.0169677298919744
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.32094955444336,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 9,
+      "train_loss": 0.4129231823452368,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.39361732017285994,
+        "prediction_mse": 0.013122108607472068,
+        "full_rollout_mse": 0.010765183888389396,
+        "actor_mse": 0.006838021155271901,
+        "idm_mse": 0.005307516371969566,
+        "sigreg_loss": 0.36372181281026167,
+        "windows": 24585,
+        "control_metric": 0.01786799827810041
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.32094955444336,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.403225998366274,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.3934810103143597,
+        "prediction_mse": 0.015158442519824874,
+        "full_rollout_mse": 0.012272944231967458,
+        "actor_mse": 0.006860165489187449,
+        "idm_mse": 0.005045092594350514,
+        "sigreg_loss": 0.36090829413985004,
+        "windows": 24585,
+        "control_metric": 0.01984979841300623
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.322021484375,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 11,
+      "train_loss": 0.397224664623936,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.38379992899102894,
+        "prediction_mse": 0.013115617813486042,
+        "full_rollout_mse": 0.010724099226506571,
+        "actor_mse": 0.006359387448467763,
+        "idm_mse": 0.004984277458276197,
+        "sigreg_loss": 0.3543344199202859,
+        "windows": 24585,
+        "control_metric": 0.017541380902288975
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.322021484375,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 12,
+      "train_loss": 0.3925737193264497,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.3819915951419609,
+        "prediction_mse": 0.013087000024010793,
+        "full_rollout_mse": 0.010684635449569838,
+        "actor_mse": 0.007470790423772027,
+        "idm_mse": 0.00496123482097976,
+        "sigreg_loss": 0.3515549845846538,
+        "windows": 24585,
+        "control_metric": 0.018062703941141747
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.322021484375,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 13,
+      "train_loss": 0.3876588200193479,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.3802232906752688,
+        "prediction_mse": 0.0130961508398282,
+        "full_rollout_mse": 0.010662356467691408,
+        "actor_mse": 0.006920498990130124,
+        "idm_mse": 0.004864893652398714,
+        "sigreg_loss": 0.35020707389228056,
+        "windows": 24585,
+        "control_metric": 0.01777262374799294
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.327232360839844,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 14,
+      "train_loss": 0.38286267871032503,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.3794608411536557,
+        "prediction_mse": 0.01327914534750716,
+        "full_rollout_mse": 0.010805359964772455,
+        "actor_mse": 0.006891502653099781,
+        "idm_mse": 0.004882022242092289,
+        "sigreg_loss": 0.3492543153745119,
+        "windows": 24585,
+        "control_metric": 0.017945402234580122
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.327369689941406,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    },
+    {
+      "epoch": 15,
+      "train_loss": 0.381583960264895,
+      "windows": 76161,
+      "validation": {
+        "loss": 0.37815597047462973,
+        "prediction_mse": 0.013564150630882267,
+        "full_rollout_mse": 0.011028940137570433,
+        "actor_mse": 0.006885281420148051,
+        "idm_mse": 0.004886200779150033,
+        "sigreg_loss": 0.3472781403813392,
+        "windows": 24585,
+        "control_metric": 0.0182283415357438
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 8.327369689941406,
+        "pytorch_peak_reserved_gib": 7.080078125
+      }
+    }
+  ],
+  "test": {
+    "loss": 0.7437366841368199,
+    "prediction_mse": 0.026011133741226152,
+    "full_rollout_mse": 0.020906579771445777,
+    "actor_mse": 0.0053001496063899076,
+    "idm_mse": 0.02298828810268664,
+    "sigreg_loss": 0.695836434563567,
+    "windows": 37908,
+    "control_metric": 0.034408280570092764
+  }
+}
