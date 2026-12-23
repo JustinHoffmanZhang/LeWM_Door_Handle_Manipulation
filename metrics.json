@@ -1,0 +1,136 @@
+{
+  "run_id": "e426d30543a8d81d-v3-s1000-13380c31",
+  "config": {
+    "version": 3,
+    "dataset": "e426d30543a8d81d",
+    "exploration": "8730ee76be19b907",
+    "history": 3,
+    "rollout": 5,
+    "image_size": 112,
+    "task_dim": 192,
+    "kin_dim": 64,
+    "total_dim": 256,
+    "action_dim": 7,
+    "camera": "obs/pixels_wrist+proprio",
+    "pixel_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "pixel_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "seed": 1000,
+    "episodes": {
+      "train": 7629,
+      "val": 2510,
+      "test": 4000
+    },
+    "windows": {
+      "train": 1480680,
+      "val": 486564,
+      "test": 957524
+    },
+    "modality": "eef_only",
+    "state_dim": 11,
+    "sim2real": true,
+    "camera_mode": "wrist_only",
+    "mirror_augment": false,
+    "success_only": true,
+    "lr": 0.0002,
+    "pretrained": "/home/zyj/projects/LeWM_Door_Handle/LeWM_Door_Handle_Manipulation/outputs/door_jaka_v1/full/e81c4b434742817d-v3-s1000-eef_only-finetune-wrist_only/latest.pt",
+    "real_data": null,
+    "real_ratio": null,
+    "validation_domain": "sim",
+    "action_mean": [
+      0.015888173133134842,
+      0.019650904461741447,
+      -0.10054239630699158,
+      -0.0181591659784317,
+      0.03186574578285217,
+      -0.033900514245033264,
+      -0.16619721055030823
+    ],
+    "action_std": [
+      0.3884681463241577,
+      0.4820692241191864,
+      0.2954457104206085,
+      0.08778901398181915,
+      0.1364794820547104,
+      0.1695786416530609,
+      0.982471227645874
+    ],
+    "state_mean": [
+      -0.2689625918865204,
+      -0.23218607902526855,
+      1.0766125917434692,
+      -0.11462931334972382,
+      0.4408709406852722,
+      -0.8670200705528259,
+      0.9194573760032654,
+      0.03188594803214073,
+      -0.1363823562860489,
+      0.057772066444158554,
+      0.00027163708000443876
+    ],
+    "state_std": [
+      0.05038003250956535,
+      0.08358679711818695,
+      0.04757888987660408,
+      0.1706055998802185,
+      0.08168956637382507,
+      0.070638507604599,
+      0.13191017508506775,
+      0.2474333643913269,
+      0.23739808797836304,
+      0.02417747490108013,
+      0.03194691985845566
+    ],
+    "scenes": {
+      "train": [
+        "door01",
+        "door02",
+        "door03",
+        "door04",
+        "door05",
+        "door06"
+      ],
+      "val": [
+        "door07",
+        "door08"
+      ],
+      "test": [
+        "door09",
+        "door10"
+      ]
+    }
+  },
+  "epoch": 1,
+  "best_epoch": 1,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.38600265808007184,
+      "windows": 1480680,
+      "validation": {
+        "loss": 0.34796656491279604,
+        "prediction_mse": 0.010761438634693622,
+        "full_rollout_mse": 0.008665112632960081,
+        "actor_mse": 0.004328601434204379,
+        "idm_mse": 0.0015848767035081983,
+        "sigreg_loss": 0.32712433691978454,
+        "windows": 50000,
+        "control_metric": 0.01332195852767286
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 5.895709991455078,
+        "pytorch_peak_reserved_gib": 4.013671875
+      }
+    }
+  ],
+  "test": null
+}
