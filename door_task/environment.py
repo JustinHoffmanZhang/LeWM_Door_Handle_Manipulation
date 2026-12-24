@@ -1,6 +1,7 @@
 """A fixed, reproducible door task built on robosuite 1.5.2 / MuJoCo 3.3.0."""
 
 from dataclasses import replace
+import os
 from pathlib import Path
 
 import mujoco
@@ -31,18 +32,27 @@ TASK_STATE_FIELDS = (
 HANDLE_PRESSED_RAD = 0.53
 WRIST_GAZE_QPOS = {
     "left": (0.6004, 0.4507, -0.2592, -1.8877, -0.9260, 1.6882, 1.5629),
+    "right_hinge": (-0.6004, 0.4507, 0.2592, -1.8877, 0.9260, 1.6882, 0.0087),
     "right": (-0.3519, -0.4585, -0.2079, -2.8065, -1.5836, 2.2372, 1.4051),
 }
 
 
-def wrist_rgb_observation(obs):
-    """Build a training sample from telemetry and the wrist RGB observation."""
-    image_key = CAMERAS[1] + "_image"
-    telemetry = {key: value for key, value in obs.items() if key != image_key}
-    sample = training_observation(telemetry)
+def camera_observation(obs):
+    """Read telemetry and the active cameras, with optional metric depth."""
+    if CAMERAS[1] + "_depth_m" in obs:
+        return training_observation(obs)
+    # The original two-camera training adapter expects depth for every RGB frame.
+    images = {name + "_image": key for name, key in zip(CAMERAS, ("pixels", "pixels_wrist"))}
+    sample = training_observation({k: v for k, v in obs.items() if k not in images})
     row_step = -1 if macros.IMAGE_CONVENTION == "opengl" else 1
-    sample["pixels_wrist"] = np.ascontiguousarray(obs[image_key][::row_step])
+    for name, key in images.items():
+        if name in obs:
+            sample[key] = np.ascontiguousarray(obs[name][::row_step])
     return sample
+
+
+# Existing wrist-only collectors import this name.
+wrist_rgb_observation = camera_observation
 
 
 class LeverDoorObject(DoorObject):
@@ -130,10 +140,15 @@ class DoorHandleEnv(Door):
     def __init__(self, *, camera_obs=False, training_sensors=False, seed=0, horizon=1000,
                  randomize_placement=False, success_angle=np.pi / 3,
                  success_hold_seconds=0.25, scene=None, handle_height_offset=None,
-                 door_hand="left", wrist_gaze_init=False, wrist_only=False, camera_depths=None):
-        if door_hand not in WRIST_GAZE_QPOS:
+                 door_hand="left", wrist_gaze_init=False, wrist_only=False, camera_depths=None,
+                 right_base_layout: str = "legacy", compliant_osc: bool = False):
+        if door_hand not in ("left", "right"):
             raise ValueError(f"Unknown door hand: {door_hand}")
         self.door_hand = door_hand
+        if right_base_layout not in ("legacy", "hinge_side"):
+            raise ValueError(f"Unknown right base layout: {right_base_layout}")
+        self.right_base_layout = right_base_layout
+        self.compliant_osc = compliant_osc
         self.wrist_gaze_init = wrist_gaze_init
         if scene is not None and scene not in SCENES:
             raise ValueError(f"Unknown door scene: {scene}")
@@ -162,6 +177,8 @@ class DoorHandleEnv(Door):
         config = load_composite_controller_config(robot="Panda")
         # Specify the coordinate frame instead of relying on version defaults.
         config["body_parts"]["right"]["input_ref_frame"] = "world"
+        if compliant_osc:
+            config["body_parts"]["right"].update(kp=75, damping_ratio=1.2)
         super().__init__(
             robots="Panda", controller_configs=config, initialization_noise=None,
             use_latch=True, use_object_obs=True, use_camera_obs=camera_obs,
@@ -175,19 +192,27 @@ class DoorHandleEnv(Door):
     def _load_model(self):
         ManipulationEnv._load_model(self)
         panda = self.robots[0]
+        hinge_side = self.door_hand == "right" and self.right_base_layout == "hinge_side"
         if self.wrist_gaze_init:
-            panda.init_qpos = WRIST_GAZE_QPOS[self.door_hand]
+            panda.init_qpos = WRIST_GAZE_QPOS["right_hinge" if hinge_side else self.door_hand]
         robot = panda.robot_model
         table_base = robot.base_xpos_offset["table"](self.table_full_size[0])
         # Leave elbow clearance while following the lowered lever around the hinge.
         right = self.door_hand == "right"
         base_offset = [-0.02, 0.25, 0.0] if right else [-0.14, -0.15, 0.0]
-        robot.set_base_xpos(np.asarray(table_base) + base_offset)
+        if hinge_side:
+            robot.set_base_xpos(np.array([0.300, -0.150, table_base[2]]))
+            robot.set_base_ori(np.array([0.0, 0.0, np.pi]))
+        else:
+            robot.set_base_xpos(np.asarray(table_base) + base_offset)
         arena = TableArena(table_full_size=self.table_full_size, table_offset=self.table_offset)
         arena.set_origin([0, 0, 0])
         # Keep the complete robot, door, and handle in the dataset camera.
         camera_pos = np.array([1.2, 0.9, 1.8])
         camera_target = [-0.37, -0.15, 1.0] if right else [-0.25, -0.15, 1.0]
+        if hinge_side:
+            camera_pos = np.array([-1.6, 0.9, 1.8])
+            camera_target = [-0.15, -0.15, 1.0]
         camera_z = camera_pos - camera_target
         camera_z /= np.linalg.norm(camera_z)
         camera_x = np.cross([0, 0, 1], camera_z)
@@ -237,7 +262,16 @@ class DoorHandleEnv(Door):
         self._right_geoms = ids(gripper.important_geoms["right_finger"])
 
     def _reset_internal(self):
-        super()._reset_internal()
+        # robosuite 1.5.2 tries int("") during EGL initialization with CUDA hidden.
+        default_egl = (self.has_offscreen_renderer and os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+                       and "MUJOCO_EGL_DEVICE_ID" not in os.environ)
+        if default_egl:
+            os.environ["MUJOCO_EGL_DEVICE_ID"] = "0"
+        try:
+            super()._reset_internal()
+        finally:
+            if default_egl:
+                del os.environ["MUJOCO_EGL_DEVICE_ID"]
         self._goal_steps = 0
         self._succeeded = False
         self._previous_state = None
@@ -273,7 +307,9 @@ class DoorHandleEnv(Door):
 
             @sensor(modality=modality)
             def depth_m(cache):
-                return get_real_depth_map(self.sim, read_buffer(cache)).astype(np.float32)
+                depth = get_real_depth_map(self.sim, read_buffer(cache)).astype(np.float32)
+                # Drop only the singleton channel. Keep the existing dual-camera schema.
+                return depth.squeeze(-1) if self._wrist_only_camera and depth.ndim == 3 else depth
 
             readers[index] = depth_m
             names[index] = cam_name + "_depth_m"
@@ -395,5 +431,5 @@ class DoorHandleEnv(Door):
         return result
 
 
-def make_env(**kwargs):
-    return DoorHandleEnv(**kwargs)
+def make_env(*, right_base_layout: str = "legacy", compliant_osc: bool = False, **kwargs):
+    return DoorHandleEnv(right_base_layout=right_base_layout, compliant_osc=compliant_osc, **kwargs)

@@ -165,6 +165,20 @@ class JakaAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "adapter is closed"):
             robot.reset()
 
+    def test_optional_raw_wrench_and_sensor_fault(self):
+        self.rc.get_torque_sensor_mode = Mock(return_value=(0, 0))
+        self.rc.get_torque_sensor_data = Mock(return_value=(0, (0, 1, [1, 2, 3, 4, 5, 6])))
+        robot = self.make_adapter()
+        np.testing.assert_array_equal(robot.reset()["wrist_wrench"], np.zeros(6))
+        self.rc.get_torque_sensor_data.assert_not_called()
+        self.rc.get_torque_sensor_mode.return_value = (0, 1)
+        np.testing.assert_array_equal(robot.reset()["wrist_wrench"], np.arange(1, 7))
+        self.rc.get_torque_sensor_data.assert_called_once_with(2)
+        self.rc.get_torque_sensor_data.return_value = (0, (17, 0, [0] * 6))
+        with self.assertRaisesRegex(RuntimeError, "sensor error 17"):
+            robot.step(np.zeros(7))
+        self.rc.servo_move_enable.assert_called_with(False)
+
     def test_lazy_sdk_construction_and_disabled_power_enable(self):
         fake_sdk = SimpleNamespace(RC=Mock(return_value=self.rc))
         config = JakaConfig(robot_ip="192.168.0.30", power_on_connect=False, enable_on_connect=False)

@@ -7,11 +7,33 @@ from dataclasses import dataclass, replace
 from threading import Lock
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 
 _EEF_POSITION = slice(14, 17)
 _TRANSLATION_METERS = 0.05
 _CAMERA_KEYS = ("pixels", "pixels_wrist", "depth_m", "depth_m_wrist")
+
+
+def _wrist_rotation(proprio):
+    p = np.asarray(proprio)
+    if p.ndim != 1 or (p.size != 9 and p.size < 21):
+        return None
+    q = p[3:7] if p.size == 9 else p[17:21]
+    if np.isfinite(q).all() and np.linalg.norm(q) > 1e-8:
+        return Rotation.from_quat(q).as_matrix()
+    return None
+
+
+def _external_wrench(raw_wrench, proprio, tool_mass_kg, wrench_bias):
+    """Return local external wrench and world push, or no direction without a valid pose."""
+    local = np.asarray(raw_wrench, dtype=np.float64) - wrench_bias
+    rotation = _wrist_rotation(proprio)
+    if rotation is None:
+        return local, None
+    # MuJoCo's ft_frame shares the grip site's axes and reads +mg at rest.
+    local[:3] -= rotation.T @ [0., 0., tool_mass_kg * 9.81]
+    return local, rotation @ local[:3]
 
 
 @dataclass
@@ -27,6 +49,13 @@ class SafetyConfig:
     max_torque_nm: float = 12.0
     deadline_ms: float = 50.0
     tare_wrench: bool = False
+    enable_admittance: bool = False
+    admittance_gain_per_n: float = 0.025
+    admittance_deadband_n: float = 18.0
+    admittance_hard_n: float = 35.0
+    torque_admittance_gain: float = 0.05
+    torque_admittance_deadband_nm: float = 6.0
+    tool_mass_kg: float = 0.0
 
     def __post_init__(self):
         low = np.asarray(self.eef_min_xyz, dtype=np.float32)
@@ -40,8 +69,15 @@ class SafetyConfig:
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
             setattr(self, name, value)
-        if not isinstance(self.tare_wrench, (bool, np.bool_)):
-            raise ValueError("tare_wrench must be a boolean")
+        for name in ("tare_wrench", "enable_admittance"):
+            if not isinstance(getattr(self, name), (bool, np.bool_)):
+                raise ValueError(f"{name} must be a boolean")
+        for name in ("admittance_gain_per_n", "admittance_deadband_n", "admittance_hard_n",
+                     "torque_admittance_gain", "torque_admittance_deadband_nm", "tool_mass_kg"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+            setattr(self, name, value)
 
 
 class SafetyGuard:
@@ -69,6 +105,13 @@ class SafetyGuard:
             self.wrench_bias = np.asarray(obs["wrist_wrench"], dtype=np.float32).copy()
             if self.wrench_bias.shape != (6,):
                 raise ValueError("wrist_wrench must have shape (6,)")
+            if self.config.tool_mass_kg:
+                bias, _ = _external_wrench(self.wrench_bias, obs.get("proprio"), self.config.tool_mass_kg, 0.)
+                self.wrench_bias = bias.astype(np.float32)
+        self.admittance_steps = 0
+        self.force_push_world = self.torque_world = None
+        if self.config.enable_admittance:
+            self._update_wrench(obs)
         self.last_action = None
         self.last_gripper = -1.0
         self.overruns = 0
@@ -101,18 +144,29 @@ class SafetyGuard:
             return "workspace_limit"
         return None
 
+    def _update_wrench(self, obs):
+        self.force_push_world = self.torque_world = None
+        if "wrist_wrench" not in obs:
+            return None
+        dtype = np.float32 if self.config.tare_wrench else np.float64
+        raw = np.asarray(obs["wrist_wrench"], dtype=dtype)
+        if raw.shape != (6,) or not np.isfinite(raw).all():
+            return raw
+        if not self.config.tool_mass_kg and not self.config.enable_admittance:
+            return raw - self.wrench_bias if self.config.tare_wrench else raw
+        local, push = _external_wrench(raw, obs.get("proprio"), self.config.tool_mass_kg, self.wrench_bias)
+        if push is not None and np.isfinite(local).all():
+            self.force_push_world = push
+            self.torque_world = _wrist_rotation(obs["proprio"]) @ local[3:]
+        return local
+
     def process_observation(self, obs: dict) -> tuple[dict, bool, str | None]:
         processed = dict(obs)
         wrench_reason = None
-        if "wrist_wrench" in obs:
-            wrench = np.asarray(obs["wrist_wrench"], dtype=(
-                np.float32 if self.config.tare_wrench else np.float64
-            ))
-            if self.config.tare_wrench:
-                if wrench.shape == (6,):
-                    with np.errstate(invalid="ignore", over="ignore"):
-                        wrench = (wrench - self.wrench_bias).astype(np.float32)
-                processed["wrist_wrench"] = wrench
+        wrench = self._update_wrench(obs)
+        if wrench is not None:
+            if self.config.tare_wrench or self.config.tool_mass_kg:
+                processed["wrist_wrench"] = wrench.astype(np.float32)
             wrench_reason = self._wrench_reason(wrench.astype(np.float64, copy=False))
             self.force_trips += int(wrench_reason is not None)
 
@@ -146,6 +200,21 @@ class SafetyGuard:
             if norm > limit:
                 group *= limit / norm
 
+    def _yield_to_contact(self, safe):
+        cfg = self.config
+        force = np.linalg.norm(self.force_push_world)
+        torque = np.linalg.norm(self.torque_world)
+        if force > cfg.admittance_deadband_n:
+            delta = cfg.admittance_gain_per_n * (force - cfg.admittance_deadband_n)
+            safe[:3] = np.clip(safe[:3] - delta * self.force_push_world / force, -1, 1)
+        if torque > cfg.torque_admittance_deadband_nm:
+            delta = cfg.torque_admittance_gain * (torque - cfg.torque_admittance_deadband_nm)
+            safe[3:6] = np.clip(safe[3:6] - delta * self.torque_world / torque, -1, 1)
+        if (force > min(cfg.admittance_deadband_n, cfg.admittance_hard_n)
+                or torque > cfg.torque_admittance_deadband_nm):
+            self.admittance_steps += 1
+        return self.force_push_world / force if force > cfg.admittance_hard_n else None
+
     def filter_action(self, action_7d, current_obs: dict | None = None) -> np.ndarray:
         """Apply workspace and norm limits before and after the slew limit."""
         error = "Expected a finite real action of shape (7,)"
@@ -162,6 +231,12 @@ class SafetyGuard:
         eef_pos = self.eef_pos
         if current_obs is not None and "proprio" in current_obs:
             eef_pos = self._eef_position(current_obs)
+        hard_direction = None
+        if self.config.enable_admittance:
+            if current_obs is not None:
+                self._update_wrench(current_obs)
+            if self.force_push_world is not None:
+                hard_direction = self._yield_to_contact(safe)
         self._limit_motion(safe, eef_pos)
         if self.last_action is not None:
             previous = self.last_action[:6].astype(np.float64)
@@ -169,6 +244,12 @@ class SafetyGuard:
             safe[:6] = np.clip(safe[:6], previous - delta, previous + delta)
             # Workspace direction and motion norms take priority over slew.
             self._limit_motion(safe, eef_pos)
+        # Slew limiting must never restore a push into a hard contact.
+        if hard_direction is not None:
+            projection = safe[:3] @ hard_direction
+            if projection > 0:
+                safe[:3] -= projection * hard_direction
+                self._limit_motion(safe, eef_pos)
         safe = safe.astype(np.float32)
         self.clamped_steps += int(not np.allclose(safe, raw, atol=1e-6))
         self.last_action = safe.copy()
@@ -192,6 +273,7 @@ class SafetyGuard:
             "max_plan_ms": float(max(history)) if history else 0.0,
             "overruns": self.overruns,
             "clamped_steps": self.clamped_steps,
+            **({"admittance_steps": self.admittance_steps} if self.config.enable_admittance else {}),
             "force_trips": self.force_trips,
             "workspace_trips": self.workspace_trips,
         }
@@ -359,6 +441,7 @@ class SimDoorAdapter(DoorRobotAdapter):
         self._camera_frames.clear()
         self._camera_frames.extend(self._capture_frames(obs) for _ in range(self.camera_lag_steps))
         self.guard.reset(obs)
+        self.raw_wrench = obs.get("wrist_wrench")
         processed, _, _ = self.guard.process_observation(obs)
         self._reset_done = True
         return processed
@@ -375,6 +458,7 @@ class SimDoorAdapter(DoorRobotAdapter):
             for key in _CAMERA_KEYS:
                 obs.pop(key, None)
             obs.update(delayed)
+        self.raw_wrench = obs.get("wrist_wrench")
         processed, tripped, reason = self.guard.process_observation(obs)
         status = dict(info)
         status["safety"] = _safety_status(self.guard, tripped, reason)
@@ -472,7 +556,7 @@ class RealRobotAdapter(DoorRobotAdapter):
         if holding:
             executed = self.guard.safe_hold_action()
         else:
-            executed = self.guard.filter_action(action_7d, current_obs=processed)
+            executed = self.guard.filter_action(action_7d)
         self._dispatch(executed)
 
         remaining_s = self._cycle_started_s + self._period_s - self._clock_fn()

@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from .environment import make_env
-from .scripted_policy import run_episode
+from .scripted_policy import ScriptedDoorPolicy, run_episode
 
 
 class ScriptedDoorTests(unittest.TestCase):
@@ -30,6 +30,47 @@ class ScriptedDoorTests(unittest.TestCase):
                                      door_hand="right", wrist_gaze_init=True)
                 self.assert_opens(result)
                 self.assertGreater(result["handle_deg"], 0)
+
+    def test_hinge_side_gaze_and_pull(self):
+        for scene, yaw in (("door09", -20), ("door01", 10)):
+            with self.subTest(scene=scene, yaw=yaw):
+                env = make_env(scene=scene, door_hand="right", right_base_layout="hinge_side",
+                               compliant_osc=True, wrist_gaze_init=True, horizon=320)
+                self.addCleanup(env.close)
+                env.placement_initializer.rotation = np.deg2rad(-90 + yaw)
+                obs = env.reset()
+                data, model = env.sim.data, env.sim.model
+                camera = model.camera_name2id("robot0_eye_in_hand")
+                local = (obs["handle_pos"] - data.cam_xpos[camera]) @ data.cam_xmat[camera].reshape(3, 3)
+                half_extent = -local[2] * np.tan(np.deg2rad(model.cam_fovy[camera] / 2))
+                self.assertLess(np.max(np.abs(local[:2])), half_extent)
+                controller = env.robots[0].part_controllers["right"]
+                np.testing.assert_allclose(controller.kp, 75)
+                np.testing.assert_allclose(controller.kd, 2 * np.sqrt(75) * 1.2)
+
+                panel = model.geom_name2id("Door_panel")
+                elbow = model.body_name2id("robot0_link4")
+                record = env._record_contact_events
+
+                def check_contacts():
+                    # Include contacts that end between 20 Hz observations.
+                    for a, b in data.contact.geom:
+                        if a == panel or b == panel:
+                            self.assertNotEqual(model.geom_bodyid[b if a == panel else a], elbow)
+                    record()
+
+                env._record_contact_events = check_contacts
+                policy = ScriptedDoorPolicy(env, obs)
+                for _ in range(env.horizon):
+                    obs, _, done, info = env.step(policy.action(obs))
+                    if policy.stage == "align":
+                        offset = obs["robot0_eef_pos"] - obs["handle_pos"]
+                        self.assertLess(offset @ policy.grasp_rotation[:, 2], 0.004)
+                    self.assertTrue(np.all(data.qpos[:7] > model.jnt_range[:7, 0]))
+                    self.assertTrue(np.all(data.qpos[:7] < model.jnt_range[:7, 1]))
+                    if done or info["success"]:
+                        break
+                self.assertTrue(info["success"], info["task_state"])
 
     def test_right_handle_geometry(self):
         env = make_env(door_hand="right", randomize_placement=True)

@@ -20,7 +20,7 @@ TASK_DIM = 192
 KIN_DIM = 64
 TOTAL_DIM = 256
 STATE_DIM = 33
-CAMERA_MODES = ("dual", "wrist_only")
+CAMERA_MODES = ("dual", "wrist_only", "wrist_rgbd")
 MODALITIES = {"full": STATE_DIM, "no_tactile": 31, "rgb_proprio": 25, "eef_only": 11}
 # Columns of the full state used by each modality, also used for cached data and weight transfer.
 STATE_COLUMNS = {
@@ -189,6 +189,19 @@ def resize_wrist(pixels_wrist):
     return _resize_rgb(pixels_wrist, crop=False)
 
 
+def resize_depth(depth_m):
+    """Convert native wrist depth in metres to unit-range NCHW without changing the source."""
+    if isinstance(depth_m, np.ndarray):
+        depth_m = np.ascontiguousarray(depth_m)
+    depth = torch.as_tensor(depth_m, dtype=torch.float32)
+    if depth.ndim >= 3 and depth.shape[-1] == 1:
+        depth = depth.squeeze(-1)
+    clean = depth.nan_to_num(nan=2.5, posinf=2.5, neginf=2.5).clamp_(0.02, 2.5).sub_(0.02).div_(2.48)
+    resized = F.interpolate(clean.reshape(-1, 1, *depth.shape[-2:]), (IMAGE_SIZE, IMAGE_SIZE),
+                            mode="bilinear", align_corners=False)
+    return resized.reshape(*depth.shape[:-2], 1, IMAGE_SIZE, IMAGE_SIZE)
+
+
 def normalize_rgb(rgb):
     return (rgb - rgb.new_tensor(PIXEL_MEAN)[:, None, None]) / rgb.new_tensor(PIXEL_STD)[:, None, None]
 
@@ -263,12 +276,12 @@ def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False, wrist_only=F
     return tuple(normalize_rgb(rgb.clamp_(0, 1)) for rgb in (crop_seq, crop0[:, 0], wrist_seq))
 
 
-def episode_progress(actions, expert_mask=None):
+def _first_close(actions, expert_mask):
     if isinstance(actions, torch.Tensor):
         actions = actions.detach().cpu().numpy()
     steps = len(actions)
     if steps == 0:
-        return np.zeros(1, dtype=np.float32)
+        return None
     closing = actions[:, 6] > 0
     closes = np.flatnonzero(closing)
     if expert_mask is not None:
@@ -278,7 +291,28 @@ def episode_progress(actions, expert_mask=None):
         expert_closes = np.flatnonzero(closing & mask)
         if expert_closes.size:
             closes = expert_closes
-    t_close = int(closes[0]) if closes.size else int(0.58 * steps)
+    return int(closes[0]) if closes.size else None
+
+
+def valid_alignment_mask(actions, expert_mask=None):
+    """Exclude open-gripper retries after the first expert close."""
+    close = _first_close(actions, expert_mask)
+    valid = np.ones(len(actions), dtype=bool)
+    if close is not None:
+        grip = actions[:, 6]
+        if torch.is_tensor(grip):
+            grip = grip.detach().cpu().numpy()
+        valid[close:] = grip[close:] >= 0
+    return valid
+
+
+def episode_progress(actions, expert_mask=None):
+    steps = len(actions)
+    if not steps:
+        return np.zeros(1, dtype=np.float32)
+    t_close = _first_close(actions, expert_mask)
+    if t_close is None:
+        t_close = int(0.58 * steps)
     t_pre = max(1, min(t_close - 1, t_close - 50))
     t_grasp = min(steps, max(t_close + 1, t_close + 25))
     # Keep the endpoints and omit coincident or out-of-order interior knots.
@@ -344,9 +378,12 @@ class SpatialTower(nn.Module):
 
 
 class DoorJEPA(nn.Module):
-    def __init__(self, state_dim=STATE_DIM):
+    def __init__(self, state_dim=STATE_DIM, camera_mode="dual"):
         super().__init__()
         self.state_dim = state_dim
+        self.rgbd = camera_mode == "wrist_rgbd"
+        if self.rgbd:
+            self.depth_tower = SpatialTower(1, 192)
         self.scene_tower = SpatialTower(3, 192)
         self.fixed_tower = SpatialTower(9, 192)
         self.wrist_tower = SpatialTower(3, 192)
@@ -354,8 +391,8 @@ class DoorJEPA(nn.Module):
             nn.Linear(state_dim * 3, 256), nn.LayerNorm(256), nn.GELU(),
             nn.Linear(256, 192), nn.LayerNorm(192), nn.GELU(),
         )
-        self.task_projector = MLP(192 * 4, 1024, TASK_DIM, nn.LayerNorm)
-        self.kin_projector = MLP(192 * 3, 512, KIN_DIM, nn.LayerNorm)
+        self.task_projector = MLP(192 * (5 if self.rgbd else 4), 1024, TASK_DIM, nn.LayerNorm)
+        self.kin_projector = MLP(192 * (5 if self.rgbd else 3), 512, KIN_DIM, nn.LayerNorm)
         self.action_encoder = Embedder(input_dim=7, emb_dim=TOTAL_DIM)
         self.predictor = ARPredictor(num_frames=HISTORY, depth=6, heads=8, mlp_dim=1024,
                                      input_dim=TOTAL_DIM, hidden_dim=TOTAL_DIM,
@@ -367,18 +404,40 @@ class DoorJEPA(nn.Module):
             nn.Linear(512, 256), nn.LayerNorm(256), nn.GELU(), nn.Linear(256, 7),
         )
 
-    def encode_multimodal(self, crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0):
+    def forward(self, crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0, depth_seq=None, prev_wrist=None):
+        inputs = (crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0)
+        if self.rgbd:
+            return self.encode_multimodal(*inputs, depth_seq, prev_wrist)
+        return self.encode_multimodal(*inputs)
+
+    def encode_multimodal(self, crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0,
+                          depth_seq=None, prev_wrist=None):
         batch, frames = crop_seq.shape[:2]
+        if self.rgbd:
+            if depth_seq is None:
+                raise ValueError("wrist_rgbd requires depth_m_wrist")
+            if self.training:
+                crop0 = crop0 * (torch.rand(batch, 1, 1, 1, device=crop0.device) >= 0.5)
+            if prev_wrist is None:
+                prev_wrist = torch.cat((wrist_seq[:, :1], wrist_seq[:, :-1]), dim=1)
+            fixed = torch.cat((wrist_seq, prev_wrist, wrist_seq - prev_wrist), dim=2)
+        else:
+            initial_crop = crop0[:, None].expand_as(crop_seq)
+            fixed = torch.cat((crop_seq, initial_crop, crop_seq - initial_crop), dim=2)
         f_scene = self.scene_tower(crop0)[:, None].expand(-1, frames, -1)
-        initial_crop = crop0[:, None].expand_as(crop_seq)
-        fixed = torch.cat((crop_seq, initial_crop, crop_seq - initial_crop), dim=2)
         f_fixed = self.fixed_tower(fixed.flatten(0, 1)).reshape(batch, frames, -1)
         f_wrist = self.wrist_tower(wrist_seq.flatten(0, 1)).reshape(batch, frames, -1)
         initial_state = norm_state0[:, None].expand_as(norm_state_seq)
         f_state = self.state_tower(torch.cat((norm_state_seq, initial_state,
                                              norm_state_seq - initial_state), dim=-1))
-        z_task = self.task_projector(torch.cat((f_scene, f_fixed, f_wrist, f_state), dim=-1))
-        z_kin = self.kin_projector(torch.cat((f_scene, f_state, f_fixed), dim=-1))
+        task = (f_scene, f_fixed, f_wrist, f_state)
+        kin = (f_scene, f_state, f_fixed)
+        if self.rgbd:
+            f_depth = self.depth_tower(depth_seq.flatten(0, 1)).reshape(batch, frames, -1)
+            task += (f_depth,)
+            kin += (f_wrist, f_depth)
+        z_task = self.task_projector(torch.cat(task, dim=-1))
+        z_kin = self.kin_projector(torch.cat(kin, dim=-1))
         return torch.cat((z_task, z_kin), dim=-1)
 
     def predict(self, emb, act_emb):
@@ -415,32 +474,38 @@ def _collect_exploration(job):
     os.environ.setdefault("LP_NUM_THREADS", "1")
     from door_task import make_env
     from door_task.scripted_policy import ScriptedDoorPolicy, rotation
-    from door_task.sensors import CAMERAS, training_observation
+    from door_task.sensors import CAMERAS
+    from door_task.environment import camera_observation
 
     index, split, scene, seed, multi = job[:5]
-    door_hand, wrist_gaze_init = job[5:] if len(job) != 5 else ("left", False)
+    door_hand, wrist_gaze_init = job[5:7] if len(job) != 5 else ("left", False)
+    wrist_only = job[7] if len(job) > 7 else False
     if door_hand not in ("left", "right"):
         raise ValueError(f"Unknown door hand {door_hand!r}.")
     rng = np.random.default_rng(seed)
     horizon = 260
     height = rng.uniform(-40, 40) / 1000 if multi else None
+    options = job[8] if len(job) > 8 else dict(camera_depths=not wrist_only)
     env = make_env(scene=scene, seed=seed, horizon=horizon, handle_height_offset=height,
                    camera_obs=True, training_sensors=True, randomize_placement=True,
-                   **supported_make_env_kwargs(make_env, door_hand=door_hand, wrist_gaze_init=wrist_gaze_init))
+                   **supported_make_env_kwargs(make_env, door_hand=door_hand, wrist_gaze_init=wrist_gaze_init,
+                                               wrist_only=wrist_only, **options))
     try:
         if multi:
             dx, dy = rng.uniform(-40, 40, 2)
             sampler = env.placement_initializer
             sampler.x_range = [(80 + dx) / 1000] * 2
             sampler.y_range = [dy / 1000] * 2
-            sampler.rotation = np.deg2rad(-90 + rng.uniform(-20, 20))
+            yaw = rng.uniform(-20, 20)
+            sampler.rotation = np.deg2rad(-90 + yaw)
 
         obs = env.reset()
         # The environment forces a post-step sample after integration. Avoid
         # rendering the same two views at the physics-substep sample boundary.
-        for camera in CAMERAS:
-            for suffix in ("image", "depth_m"):
-                env.modify_observable(f"{camera}_{suffix}", "sampling_rate", env.control_freq / (2 * horizon))
+        if not wrist_only:
+            for camera in CAMERAS:
+                for suffix in (("image", "depth_m") if options["camera_depths"] else ("image",)):
+                    env.modify_observable(f"{camera}_{suffix}", "sampling_rate", env.control_freq / (2 * horizon))
         policy = ScriptedDoorPolicy(env, obs)
         # Deadlines still collect four bursts when an earlier disturbance stalls a stage.
         schedule = (
@@ -452,10 +517,17 @@ def _collect_exploration(job):
         actions = np.empty((horizon, 7), dtype=np.float32)
         expert_mask = np.ones(horizon, dtype=bool)
         sensor_keys = ("proprio", "fingerpad_normal_force", "wrist_wrench")
+        views = [("wrist_pixels", "pixels_wrist", resize_wrist)]
+        if not wrist_only:
+            views.append(("crop_pixels", "pixels", resize_fixed_crop))
+        frame_keys = (*sensor_keys, *(key for _, key, _ in views))
+
+        if options["camera_depths"]:
+            frame_keys += ("depth_m_wrist",)
 
         def observe(obs):
-            sample = training_observation(obs)
-            return {key: sample[key] for key in ("pixels", "pixels_wrist", *sensor_keys)}
+            sample = camera_observation(obs)
+            return {key: sample[key] for key in frame_keys}
 
         frames = [observe(obs)]
         burst, remaining, lost_contact = 0, 0, 0
@@ -507,21 +579,27 @@ def _collect_exploration(job):
     steps = len(frames) - 1
     state = build_robot_state(*(np.stack([frame[key] for frame in frames]) for key in sensor_keys))
     data = dict(state=state.numpy(), action=actions[:steps], expert_mask=expert_mask[:steps])
-    for field, key, resize in (("crop_pixels", "pixels", resize_fixed_crop),
-                               ("wrist_pixels", "pixels_wrist", resize_wrist)):
+    if options["camera_depths"]:
+        depth = np.stack([frame["depth_m_wrist"] for frame in frames]).astype(np.float32, copy=False)
+        data["depth_m_wrist"] = depth.squeeze(-1) if depth.ndim == 4 else depth
+    for field, key, resize in views:
         data[field] = torch.cat([
             resize(np.stack([frame[key] for frame in frames[start:start + 32]]))
             .movedim(1, -1).mul_(255).round_().to(torch.uint8)
             for start in range(0, len(frames), 32)
         ]).contiguous().numpy()
-    return index, dict(split=split, scene=scene or "", success=bool(info["success"]), steps=steps), data
+    attrs = dict(split=split, scene=scene or "", success=bool(info["success"]), steps=steps)
+    if multi:
+        attrs["placement_xy_mm_yaw_deg_height_mm"] = (dx, dy, yaw, height * 1000)
+    return index, attrs, data
 
 
 def _explore_worker_init():
     torch.set_num_threads(1)
 
 
-def _cache_is_complete(path, count, door_hand="left", wrist_gaze_init=False):
+def _cache_is_complete(path, count, door_hand="left", wrist_gaze_init=False, wrist_only=False,
+                       right_base_layout="legacy", compliant_osc=False, camera_depths=False, multi=None):
     import h5py
 
     try:
@@ -530,13 +608,21 @@ def _cache_is_complete(path, count, door_hand="left", wrist_gaze_init=False):
                     and bool(cache.attrs.get("complete"))
                     and cache.attrs.get("door_hand", "left") == door_hand
                     and bool(cache.attrs.get("wrist_gaze_init", False)) == bool(wrist_gaze_init)
-                    and len(cache["episodes"]) >= count)
+                    and cache.attrs.get("right_base_layout", "legacy") == right_base_layout
+                    and cache.attrs.get("compliant_osc", False) == compliant_osc
+                    and cache.attrs.get("camera_depths", False) == camera_depths
+                    and (multi is None or cache.attrs.get("multi", False) == multi)
+                    and len(cache["episodes"]) >= count
+                    and (not camera_depths or all("depth_m_wrist" in ep for ep in cache["episodes"].values()))
+                    and (all("wrist_pixels" in ep for ep in cache["episodes"].values())
+                         if wrist_only else not cache.attrs.get("wrist_only", False)))
     except (OSError, KeyError):
         return False
 
 
 def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episodes=24,
-                             workers=min(8, os.cpu_count() or 4), door_hand="left", wrist_gaze_init=False):
+                             workers=min(8, os.cpu_count() or 4), door_hand="left", wrist_gaze_init=False,
+                             wrist_only=False, right_base_layout="legacy", compliant_osc=False, camera_depths=False):
     """Collect train and validation perturbation trajectories into an atomic local cache."""
     import fcntl
     import multiprocessing
@@ -549,14 +635,20 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
         raise ValueError(f"Unknown door hand {door_hand!r}.")
     root = Path(data_root)
     path = root / "explore_v1.h5"
+    multi = root.name in ("door_handles_v2", "door_jaka_v1", "door_jaka_v2")
+    first = next((root / "episodes").glob("ep_*.h5"), None)
+    if first and not multi:
+        with h5py.File(first, "r") as episode:
+            multi = "placement_xy_mm_yaw_deg_height_mm" in episode.attrs
+    options = dict(right_base_layout=right_base_layout, compliant_osc=compliant_osc, camera_depths=camera_depths)
     count = train_episodes + val_episodes
-    if _cache_is_complete(path, count, door_hand, wrist_gaze_init):
+    if _cache_is_complete(path, count, door_hand, wrist_gaze_init, wrist_only, multi=multi, **options):
         return path
     root.mkdir(parents=True, exist_ok=True)
     lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if _cache_is_complete(path, count, door_hand, wrist_gaze_init):
+        if _cache_is_complete(path, count, door_hand, wrist_gaze_init, wrist_only, multi=multi, **options):
             return path
         jobs = []
         for split, size, scenes in (("train", train_episodes, range(1, 7)),
@@ -565,12 +657,13 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
             for i in range(size):
                 index = len(jobs)
                 jobs.append((index, split, names[i % len(names)], seed + index,
-                             root.name == "door_handles_v2", door_hand, wrist_gaze_init))
+                             multi, door_hand, wrist_gaze_init, wrist_only, options))
         partial = path.with_suffix(".h5.partial")
         try:
             with h5py.File(partial, "w") as cache:
                 cache.attrs.update(version=EXPLORE_VERSION, complete=False, seed=seed,
-                                   door_hand=door_hand, wrist_gaze_init=bool(wrist_gaze_init))
+                                   door_hand=door_hand, wrist_gaze_init=bool(wrist_gaze_init),
+                                   wrist_only=bool(wrist_only), multi=multi, **options)
                 episodes = cache.create_group("episodes")
 
                 def write(results):
@@ -578,7 +671,7 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
                         ep = episodes.create_group(f"ep_{index:04d}")
                         ep.attrs.update(attrs)
                         for key, value in data.items():
-                            chunks = (1, *value.shape[1:]) if value.ndim == 4 else True
+                            chunks = (1, *value.shape[1:]) if value.ndim >= 3 else True
                             ep.create_dataset(key, data=value, chunks=chunks, compression="lzf")
                         if completed % 8 == 0 or completed == count:
                             print(f"探索轨迹 {completed}/{count}", flush=True)

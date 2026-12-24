@@ -22,8 +22,9 @@ class ScriptedDoorPolicy:
     All movement, including the door's movement, results from robot actions.
     """
 
-    def __init__(self, env, obs):
+    def __init__(self, env, obs, *, smooth_align: bool = False):
         self.env = env
+        self.smooth_align = smooth_align or env.compliant_osc
         data, model = env.sim.data, env.sim.model
         hinge, lever = (model.joint_name2id(name) for name in env.door.joints[:2])
         self.hinge = data.xanchor[hinge].copy()
@@ -39,6 +40,12 @@ class ScriptedDoorPolicy:
         along = np.cross(outward, up)
         top_down = np.column_stack((outward, along, -up))
         self.grasp_rotation = rotation(along, np.deg2rad(-65)) @ top_down
+        self.hinge_side = env.door_hand == "right" and env.right_base_layout == "hinge_side"
+        if self.hinge_side:
+            # The mirrored wrist swaps the two fingers. Avoid a half-turn about grip Z.
+            self.grasp_rotation[:, :2] *= -1
+            # Negative door yaw brings the hand closest to the base.
+            self.pull_tilt = np.array([0.75, 0.65, 0.0]) * np.clip(0.66 + outward[0], 0, 1)
         self.integral = np.zeros(3)
         self.stage = "approach"
         self.stage_steps = 0
@@ -72,7 +79,11 @@ class ScriptedDoorPolicy:
             lever_angle = min(0.66, max(0.0, state["handle_angle"]) + 0.27, 0.027 * self.stage_steps)
         elif self.stage == "pull":
             lever_angle = 0.64
-            door_angle = min(self.env.success_angle + 0.20, door_angle + 0.06)
+            overpull = 0.08 if self.smooth_align else 0.20
+            lead = 0.04 if self.smooth_align else 0.06
+            door_angle = min(self.env.success_angle + overpull, door_angle + lead)
+            if self.smooth_align and door_angle >= self.env.success_angle:
+                self.integral *= 0.6  # Bleed off accumulated pull during the hold.
 
         # The joint axes define positive travel downward and outward.
         turn = rotation(self.turn_axis, lever_angle)
@@ -80,12 +91,25 @@ class ScriptedDoorPolicy:
         position = self.pivot + turn @ self.radius
         if self.stage == "approach":
             position -= 0.09 * self.grasp_rotation[:, 2]
+        elif self.smooth_align and self.stage == "align":
+            t = min(self.stage_steps / 20, 1.0)
+            position -= 0.09 * (1 - t * t * (3 - 2 * t)) * self.grasp_rotation[:, 2]
         position = self.hinge + swing @ (position - self.hinge)
         orientation = swing @ turn @ self.grasp_rotation
 
+        if self.hinge_side and self.stage == "pull":
+            # As the door swings toward the pedestal, tilt the wrist about the
+            # grip site to keep link 7 clear and avoid folding joint 4 to its stop.
+            tilt = self.pull_tilt * min(door_angle, 1.0)
+            orientation = orientation @ Rotation.from_rotvec(tilt).as_matrix()
+
         error = position - obs["robot0_eef_pos"]
         # Bounded integral compensates for steady tracking error under load.
-        self.integral = np.clip(self.integral + 0.08 * error, -0.045, 0.045)
+        limit = 0.020 if self.smooth_align else 0.045
+        if self.smooth_align and self.stage == "align":
+            # Free-space tracking lag during insertion must not build a pullback.
+            limit = 0.0
+        self.integral = np.clip(self.integral + 0.08 * error, -limit, limit)
         delta_pos = (1.4 * error + self.integral) / 0.05
         wrist = Rotation.from_quat(obs["robot0_eef_quat_site"]).as_matrix()
         delta_rot = Rotation.from_matrix(orientation @ wrist.T).as_rotvec() * (2 / 0.5)

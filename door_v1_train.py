@@ -4,7 +4,9 @@ from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
+import inspect
 from itertools import accumulate
 import json
 import math
@@ -21,15 +23,15 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.data import DataLoader, default_collate
+from torch.utils.data import DataLoader, Sampler, Subset, default_collate
 
 from door_lewm import (
     CAMERA_MODES, EXPLORE_VERSION, HISTORY, IMAGE_SIZE, KIN_DIM, MODALITIES, PIXEL_MEAN, PIXEL_STD, ROLLOUT,
     STATE_COLUMNS, STATE_DIM, TASK_DIM, TOTAL_DIM, DoorJEPA, augment_rgb_triplet, build_robot_state,
     ensure_exploration_cache, episode_progress, mirror_door_action, mirror_robot_state, normalize_rgb,
-    resize_fixed_crop, resize_wrist,
+    resize_depth, resize_fixed_crop, resize_wrist, valid_alignment_mask,
 )
-from door_v1 import (GB, GIB, MULTI_DATA, PROJECT, SCENE_DATA, SCENE_VERSION, VERSION, available_ram,
+from door_v1 import (DATA, JAKA_DATA, JAKA_V2_DATA, GB, GIB, MULTI_DATA, PROJECT, SCENE_DATA, SCENE_VERSION, VERSION, available_ram,
                      pipeline_lock, records, require_space, setup, storage_options)
 from lewm.module import ARPredictor, Embedder, MLP, SIGReg
 
@@ -49,7 +51,7 @@ def resources(args, ram):
     batch = 4
     if device == "cuda":
         free, total = torch.cuda.mem_get_info()
-        budget = min(8*GIB, int(free * 0.75), free - GIB)
+        budget = min(10*GIB, int(free * 0.88), free - GIB // 2)
         print(f"{torch.cuda.get_device_name()} | 显存空闲 {free/GIB:.1f}/{total/GIB:.1f} GiB")
         if budget < GIB:
             if args.device == "cuda":
@@ -58,7 +60,7 @@ def resources(args, ram):
         else:
             torch.cuda.set_per_process_memory_fraction(budget / total)
             if args.batch_size is not None:
-                batch = min(64, args.batch_size)
+                batch = min(128, args.batch_size)
             elif free >= 4*GIB and ram >= 8*GIB:
                 batch = 64
             else:
@@ -74,12 +76,22 @@ def window_count(row):
     return max(0, int(row["steps"]) - WINDOW + 2)
 
 
-def exploration_rows(root):
+def _preload_plan(groups, camera_mode, ram):
+    frames = sum(int(row["steps"]) + 1 for group in groups for row in group)
+    estimated_bytes = frames * IMAGE_SIZE * IMAGE_SIZE * {"dual": 6, "wrist_only": 3, "wrist_rgbd": 7}[camera_mode]
+    return estimated_bytes, ram >= 20 * GIB and estimated_bytes <= int(ram * 0.45)
+
+
+def exploration_rows(root, camera_mode=None):
     path = root / "explore_v1.h5"
     if not path.is_file():
         return [], None
     with h5py.File(path, "r") as cache:
         if cache.attrs.get("version") != EXPLORE_VERSION or not cache.attrs.get("complete"):
+            return [], None
+        if camera_mode == "dual" and cache.attrs.get("wrist_only", False):
+            return [], None
+        if camera_mode == "wrist_rgbd" and not cache.attrs.get("camera_depths", False):
             return [], None
         rows = []
         for key, episode in cache["episodes"].items():
@@ -94,6 +106,8 @@ def exploration_rows(root):
             rows.append(dict(path=path.name, group=key, steps=int(episode.attrs["steps"]),
                              split=split, scene=scene, success=bool(episode.attrs["success"]),
                              protocol="explore"))
+            if "placement_xy_mm_yaw_deg_height_mm" in episode.attrs:
+                rows[-1]["yaw_deg"] = float(episode.attrs["placement_xy_mm_yaw_deg_height_mm"][2])
         identity = [EXPLORE_VERSION, int(cache.attrs.get("seed", -1)), rows]
         door_hand = cache.attrs.get("door_hand", "left")
         wrist_gaze_init = bool(cache.attrs.get("wrist_gaze_init", False))
@@ -134,13 +148,26 @@ def _open_episode(root, row):
 
 
 def _pixels(episode, frames, fixed, camera_mode="dual"):
-    fixed = fixed and camera_mode != "wrist_only"
+    fixed = fixed and camera_mode == "dual"
     cached = "crop_pixels" if fixed else "wrist_pixels"
-    if cached in episode:
-        return episode[cached][frames]
-    pixels = episode["obs/pixels" if fixed else "obs/pixels_wrist"][frames]
+    resized = cached in episode
+    dataset = episode[cached if resized else ("obs/pixels" if fixed else "obs/pixels_wrist")]
+    # For two nonadjacent reference frames, HDF5 fancy indexing spends most
+    # of the read building a pixel selection while holding the h5py lock.
+    if isinstance(frames, np.ndarray) and frames.size in (1, 2):
+        pixels = np.stack([dataset[i] for i in frames])
+    else:
+        pixels = dataset[frames]
+    if resized:
+        return pixels
     resize = resize_fixed_crop if fixed else resize_wrist
     return resize(pixels).movedim(-3, -1).mul_(255).round_().to(torch.uint8).contiguous().numpy()
+
+
+def _depth(file, frames):
+    dataset = file["depth_m_wrist" if "depth_m_wrist" in file else "obs/depth_m_wrist"]
+    depth = np.stack([dataset[i] for i in frames]) if isinstance(frames, np.ndarray) else dataset[frames]
+    return resize_depth(depth).numpy()
 
 
 @dataclass
@@ -153,6 +180,12 @@ class _Episode:
     crop0: np.ndarray
     crop_pixels: np.ndarray | None
     wrist_pixels: np.ndarray | None
+    depth: np.ndarray | None
+
+    @cached_property
+    def valid(self):
+        mask = valid_alignment_mask(self.action, self.expert_mask)
+        return np.append(mask, mask[-1])
 
 
 def _read_episode(root, row, preload, modality="full", camera_mode="dual"):
@@ -177,55 +210,72 @@ def _read_episode(root, row, preload, modality="full", camera_mode="dual"):
             expert_mask = file["expert_mask"][:]
         else:
             expert_mask = file["stage"][:] != b"early_pull" if "stage" in file else np.ones(len(action), dtype=bool)
-        crop, wrist = None, None
+        crop = wrist = depth = None
         if preload:
             # Bound each worker's temporary raw RGB and float resizing buffers.
             images = []
-            for fixed in ((False,) if camera_mode == "wrist_only" else (True, False)):
+            for fixed in ((False,) if camera_mode != "dual" else (True, False)):
                 image = np.empty((len(state), IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.uint8)
                 for start in range(0, len(image), 32):
                     frames = slice(start, start + 32)
                     image[frames] = _pixels(file, frames, fixed, camera_mode)
                 images.append(image)
             crop, wrist = images[0], images[-1]
+            if camera_mode == "wrist_rgbd":
+                depth = np.empty((len(state), 1, IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
+                for start in range(0, len(depth), 32):
+                    frames = slice(start, start + 32)
+                    depth[frames] = _depth(file, frames)
         crop0 = crop[0] if preload else _pixels(file, 0, fixed=True, camera_mode=camera_mode)
     return _Episode(state, action, expert_mask, episode_progress(action, expert_mask), bool(row["success"]),
-                    crop0, crop, wrist)
+                    crop0, crop, wrist, depth)
 
 
 class Windows:
     def __init__(self, root, rows, *, preload=False, align=False, modality="full", camera_mode="dual",
-                 sim2real_lag=False, mirror_augment=False):
+                 sim2real_lag=False, mirror_augment=False, multi_lookahead_paired=False, xyz_jitter=0.):
         if camera_mode not in CAMERA_MODES:
             raise ValueError(f"Unknown camera mode {camera_mode!r}.")
         self.root = root
         self.rows = rows
+        self.preload = preload
         self.modality = modality
         self.state_dim = MODALITIES[modality]
         self.camera_mode = camera_mode
         self.mirror_augment = bool(mirror_augment)
         self.sim2real_lag = sim2real_lag
+        self.offsets = (0, 1, 3, 5) if multi_lookahead_paired else (0, 5)
+        self.xyz_jitter = xyz_jitter
+        if xyz_jitter:
+            self.translations = torch.empty(len(rows), 3).share_memory_()
+            self.reset_jitter()
         self.ends = list(accumulate(map(window_count, rows)))
-        if preload:
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                self.episodes = list(pool.map(lambda row: _read_episode(root, row, True, modality, camera_mode),
+        if preload or len(rows) > 32:
+            workers = 8 if preload else min(16, os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                self.episodes = list(pool.map(lambda row: _read_episode(root, row, preload, modality, camera_mode),
                                               rows))
         else:
             # Keep compact metadata and sensor streams resident. Read RGB on demand.
             self.episodes = [_read_episode(root, row, False, modality, camera_mode) for row in rows]
         self.buckets = [dict() for _ in range(PROGRESS_BUCKETS)]
         self.alignment_episodes = set()
-        if align:
+        if align or sum(r["success"] and r.get("protocol") in ("expert", "real") for r in rows) >= 2:
             for i, (row, episode) in enumerate(zip(rows, self.episodes)):
-                if episode.success and row["protocol"] in ("expert", "real"):
+                if episode.success and row.get("protocol") in ("expert", "real"):
                     self.alignment_episodes.add(i)
                     buckets = np.minimum((episode.progress * PROGRESS_BUCKETS).astype(int), PROGRESS_BUCKETS - 1)
-                    for bucket in np.unique(buckets):
+                    buckets[~episode.valid] = -1
+                    for bucket in np.unique(buckets[episode.valid]):
                         self.buckets[bucket][i] = np.flatnonzero(buckets == bucket)
         self.bucket_episodes = [tuple(bucket) for bucket in self.buckets]
 
     def __len__(self):
         return self.ends[-1] if self.ends else 0
+
+    def reset_jitter(self):
+        if self.xyz_jitter:
+            self.translations.uniform_(-self.xyz_jitter, self.xyz_jitter)
 
     def _location(self, index):
         episode = bisect_right(self.ends, index)
@@ -235,22 +285,39 @@ class Windows:
     def _observation(self, episode_idx, frames, image_lag=0):
         episode = self.episodes[episode_idx]
         image_frames = frames
+        depth = None
         if image_lag:
             image_frames = slice(max(0, frames.start - image_lag), frames.stop - image_lag)
         if episode.crop_pixels is not None:
             crop, wrist = episode.crop_pixels[image_frames], episode.wrist_pixels[image_frames]
+            if episode.depth is not None:
+                depth = episode.depth[image_frames]
         else:
             with _open_episode(self.root, self.rows[episode_idx]) as file:
                 wrist = _pixels(file, image_frames, fixed=False, camera_mode=self.camera_mode)
-                crop = wrist if self.camera_mode == "wrist_only" else _pixels(file, image_frames, fixed=True)
+                crop = wrist if self.camera_mode != "dual" else _pixels(file, image_frames, fixed=True)
+                if self.camera_mode == "wrist_rgbd":
+                    depth = _depth(file, image_frames)
         if image_lag and frames.start < image_lag:
             pad = ((image_lag - frames.start, 0), (0, 0), (0, 0), (0, 0))
             wrist = np.pad(wrist, pad, mode="edge")
-            crop = wrist if self.camera_mode == "wrist_only" else np.pad(crop, pad, mode="edge")
-        return dict(crop_seq=crop, crop0=episode.crop0, wrist_seq=wrist,
-                    state_seq=episode.state[frames], state0=episode.state[0])
+            crop = wrist if self.camera_mode != "dual" else np.pad(crop, pad, mode="edge")
+            if depth is not None:
+                depth = np.pad(depth, pad, mode="edge")
+        result = dict(crop_seq=crop, crop0=episode.crop0, wrist_seq=wrist,
+                      state_seq=episode.state[frames], state0=episode.state[0])
+        if depth is not None:
+            result["depth_seq"] = depth
+        if self.xyz_jitter:
+            start = STATE_COLUMNS[self.modality].index(14)
+            for key in ("state_seq", "state0"):
+                result[key] = result[key].copy()
+                result[key][..., start:start + 3] += self.translations[episode_idx].numpy()
+        return result
 
     def _mirror_observation(self, observation):
+        if "depth_seq" in observation:
+            observation["depth_seq"] = observation["depth_seq"][..., ::-1].copy()
         for key in ("crop_seq", "crop0", "wrist_seq"):
             observation[key] = np.ascontiguousarray(observation[key][..., ::-1, :])
         for key in ("state_seq", "state0"):
@@ -273,16 +340,32 @@ class Windows:
         return dict(**observation, index=index, action=action, expert_mask=episode.expert_mask[actions],
                     success=episode.success, mirrored=mirrored)
 
+    @cached_property
+    def _reference_pool(self):
+        return ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+
+    def _reference(self, spec):
+        _, _, reference_idx, frames, inverse, is_mirrored = spec
+        reference = self._observation(reference_idx, frames)
+        for key in reference:
+            if key.endswith("_seq"):
+                reference[key] = reference[key][inverse]
+        return self._mirror_observation(reference) if is_mirrored else reference
+
     def aligned_batch(self, indices, rng, mirrored=None):
         if not self.alignment_episodes:
             return None
-        queries, weights, references = [], [], []
+        # Draw every match in query order before dispatching any reads.
+        specs = []
         for query, index in enumerate(indices.tolist()):
             episode_idx, t = self._location(index)
             episode = self.episodes[episode_idx]
             if not episode.success or not bool(episode.expert_mask[t + CURRENT]):
                 continue
-            progress = episode.progress[[t + CURRENT, t + WINDOW - 1]]
+            times = t + CURRENT + np.asarray(self.offsets)
+            if not episode.valid[times].all():
+                continue
+            progress = episode.progress[times]
             bucket = min(int(progress[0] * PROGRESS_BUCKETS), PROGRESS_BUCKETS - 1)
             for nearby in NEARBY_BUCKETS[bucket]:
                 candidates = self.buckets[nearby]
@@ -296,22 +379,76 @@ class Windows:
             if includes_query and choice >= bisect_left(episode_choices, episode_idx):
                 choice += 1
             reference_idx = episode_choices[choice]
-            ref_progress = self.episodes[reference_idx].progress
+            ref = self.episodes[reference_idx]
+            ref_progress = ref.progress
             bucket_frames = candidates[reference_idx]
             first = bucket_frames[np.abs(ref_progress[bucket_frames] - progress[0]).argmin()]
-            last = np.abs(ref_progress - progress[1]).argmin()
-            # h5py requires strictly increasing fancy indices.
-            frames, inverse = np.unique([first, max(first, last)], return_inverse=True)
-            reference = self._observation(reference_idx, frames)
-            for key in ("crop_seq", "wrist_seq", "state_seq"):
-                reference[key] = reference[key][inverse]
-            queries.append(query)
-            weights.append(0.25 + 0.75 * (np.minimum(progress / 0.25, 1.0) ** 2))
-            references.append(self._mirror_observation(reference)
-                              if mirrored is not None and bool(mirrored[query]) else reference)
-        if not references:
+            valid = np.flatnonzero(ref.valid)
+            targets = [first] + [max(first, valid[np.abs(ref_progress[valid] - goal).argmin()])
+                                 for goal in progress[1:]]
+            if self.camera_mode == "wrist_rgbd":
+                # Sparse targets need their own immediately preceding wrist frame.
+                targets = [i for t in targets for i in (max(0, t - 1), t)]
+            frames, inverse = np.unique(targets, return_inverse=True)
+            weight = 0.25 + 0.75 * (np.minimum(progress / 0.25, 1.0) ** 2)
+            specs.append((query, weight, reference_idx, frames, inverse,
+                          mirrored is not None and bool(mirrored[query])))
+        if not specs:
             return None
+        fetch = map if self.preload else self._reference_pool.map
+        references = list(fetch(self._reference, specs))
+        queries, weights = zip(*(spec[:2] for spec in specs))
         return torch.tensor(queries), torch.from_numpy(np.stack(weights)), default_collate(references)
+
+
+class _WindowSampler(Sampler[int]):
+    """Sample global Windows indices so alignment can still look up each query."""
+
+    def __init__(self, windows, seed, explore_ratio=None, epoch_windows=None, balance_yaw=False):
+        self.seed = seed
+        self.epoch = 0
+        self.size = len(windows)
+        self.total = epoch_windows if epoch_windows is not None else self.size
+        self.explore_count = None
+        self.yaw = None
+        if balance_yaw:
+            buckets = [round(float(row.get("yaw_deg", 0)) / 10) for row in windows.rows]
+            self.yaw = np.repeat(buckets, np.diff(windows.ends, prepend=0))
+        if explore_ratio is None:
+            if not balance_yaw:
+                self.total = min(self.total, self.size)
+            return
+
+        counts = np.diff(windows.ends, prepend=0)
+        explore = np.repeat([row["protocol"] == "explore" for row in windows.rows], counts)
+        self.explore_indices = np.flatnonzero(explore)
+        self.main_indices = np.flatnonzero(~explore)
+        if not len(self.explore_indices) or not len(self.main_indices):
+            raise ValueError("--explore-ratio requires both exploration and main training windows.")
+        self.explore_count = round(self.total * explore_ratio)
+
+    def __len__(self):
+        return self.total
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+
+        def draw(pool, count):
+            if self.yaw is not None:
+                _, inverse, freq = np.unique(self.yaw[pool], return_inverse=True, return_counts=True)
+                weights = 1.0 / freq[inverse]
+                return rng.choice(pool, size=count, p=weights / weights.sum())
+            if count <= len(pool):
+                return rng.choice(pool, size=count, replace=False)
+            repeats, remainder = divmod(count, len(pool))
+            return np.concatenate((np.tile(pool, repeats), rng.choice(pool, size=remainder, replace=False)))
+
+        if self.explore_count is None:
+            return map(int, draw(np.arange(self.size), self.total))
+        indices = np.concatenate((draw(self.explore_indices, self.explore_count),
+                                  draw(self.main_indices, self.total - self.explore_count)))
+        rng.shuffle(indices)
+        return map(int, indices)
 
 
 class MixedWindows:
@@ -327,6 +464,7 @@ class MixedWindows:
         if sim_trainset.camera_mode != real_trainset.camera_mode:
             raise ValueError("Mixed training requires the same camera mode in both domains.")
         self.sim, self.real = sim_trainset, real_trainset
+        self.preload = self.sim.preload and self.real.preload
         self.rows = self.sim.rows + self.real.rows
         self.state_dim = self.sim.state_dim
         self.camera_mode = self.sim.camera_mode
@@ -334,7 +472,12 @@ class MixedWindows:
         epoch_size = len(self.real) if real_ratio == 1 else len(self.sim)
         self.real_count = round(epoch_size * real_ratio)
         self.sim_count = epoch_size - self.real_count
+        self._indices = torch.empty(epoch_size, dtype=torch.int64)
         self.set_epoch(0)
+
+    @property
+    def index_map(self):
+        return self._indices.numpy()
 
     def set_epoch(self, epoch):
         rng = np.random.default_rng(self.seed + epoch)
@@ -343,7 +486,8 @@ class MixedWindows:
         real = np.concatenate((np.tile(np.arange(len(self.real)), repeats),
                                rng.choice(len(self.real), size=remainder, replace=False)))
         windows = np.concatenate((sim, real + len(self.sim)))
-        self.index_map = rng.permutation(windows)
+        # Update in place so persistent DataLoader workers see the new epoch.
+        self.index_map[:] = rng.permutation(windows)
 
     def __len__(self):
         return len(self.index_map)
@@ -418,7 +562,8 @@ def train_stats(data):
 
 def build_model(config=None):
     if config is None or config.get("version", 2) != 2:
-        return DoorJEPA(state_dim=config.get("state_dim", STATE_DIM) if config else STATE_DIM)
+        config = config or {}
+        return DoorJEPA(state_dim=config.get("state_dim", STATE_DIM), camera_mode=config.get("camera_mode", "dual"))
 
     from transformers import ViTConfig, ViTModel
     from lewm.jepa import JEPA
@@ -435,25 +580,30 @@ def build_model(config=None):
 
 def _model_inputs(batch, stats, training, sim2real=False, camera_mode="dual"):
     device = stats["state_mean"].device
-    rgb = [batch[name].to(device=device, dtype=torch.float32).movedim(-1, -3).div_(255)
-           for name in ("crop_seq", "crop0", "wrist_seq")]
+    names = ("crop_seq", "crop0") if camera_mode != "dual" else ("crop_seq", "crop0", "wrist_seq")
+    rgb = [batch[name].to(device=device, dtype=torch.float32, non_blocking=True).movedim(-1, -3).div_(255)
+           for name in names]
+    if camera_mode != "dual":
+        rgb.append(rgb[0])
     if training:
-        rgb = augment_rgb_triplet(*rgb, sim2real=sim2real, wrist_only=camera_mode == "wrist_only")
+        rgb = augment_rgb_triplet(*rgb, sim2real=sim2real, wrist_only=camera_mode != "dual")
     else:
         rgb = tuple(map(normalize_rgb, rgb))
-    states = [(batch[name].to(device) - stats["state_mean"]) / stats["state_std"]
+    states = [(batch[name].to(device=device, non_blocking=True) - stats["state_mean"]) / stats["state_std"]
               for name in ("state_seq", "state0")]
     if training and sim2real:
         states[0] = states[0] + torch.randn_like(states[0]) * 0.015
+    if camera_mode == "wrist_rgbd":
+        return (*rgb, *states, batch["depth_seq"].to(device, non_blocking=True))
     return (*rgb, *states)
 
 
-def objective(model, reg, batch, stats, reference=None, *, sim2real=False, camera_mode="dual"):
+def objective(model, reg, batch, stats, reference=None, *, sim2real=False, camera_mode="dual",
+              paired_actor_weight=0.25, same_actor_weight=0.50):
     device = stats["action_mean"].device
-    crop, crop0, wrist, state, state0 = _model_inputs(batch, stats, model.training, sim2real=sim2real,
-                                                   camera_mode=camera_mode)
-    actions = batch["action"].to(device)
-    z = model.encode_multimodal(crop, crop0, wrist, state, state0).float()
+    inputs = _model_inputs(batch, stats, model.training, sim2real=sim2real, camera_mode=camera_mode)
+    actions = batch["action"].to(device, non_blocking=True)
+    z = model(*inputs).float()
     z_task, z_kin = z.split((TASK_DIM, KIN_DIM), dim=-1)
     z_curr = z[:, :HISTORY]
     history_actions = actions
@@ -491,7 +641,7 @@ def objective(model, reg, batch, stats, reference=None, *, sim2real=False, camer
     idm_mse = F.mse_loss(u_idm.tanh(), actions)
     loss_idm = F.smooth_l1_loss(u_idm, u_target) + idm_mse
 
-    eligible = torch.where(batch["success"] & batch["expert_mask"][:, CURRENT])[0].to(device)
+    eligible = torch.where(batch["success"] & batch["expert_mask"][:, CURRENT])[0].to(device, non_blocking=True)
     loss_actor = actor_mse = z.new_zeros(())
     if eligible.numel():
         current = z[eligible, CURRENT][:, None].expand(-1, 3, -1)
@@ -502,26 +652,45 @@ def objective(model, reg, batch, stats, reference=None, *, sim2real=False, camer
         actor_mse = F.mse_loss(u_act.tanh(), action)
         loss_actor = F.smooth_l1_loss(u_act, target) + actor_mse + 1e-4 * u_act.square().mean()
 
-    loss_align = loss_actor_paired = z.new_zeros(())
+    loss_align = loss_actor_paired = paired_actor_mse = z.new_zeros(())
+    paired_windows = 0
     if reference is not None:
         query, weight, ref_batch = reference
-        query = query.to(device)
+        query = query.to(device, non_blocking=True)
         inputs = _model_inputs(ref_batch, stats, model.training, sim2real=sim2real, camera_mode=camera_mode)
-        z_paired = model.encode_multimodal(*inputs)[..., :TASK_DIM].float()
+        if camera_mode == "wrist_rgbd":
+            # Use each predecessor only for the temporal difference, skipping redundant tower passes.
+            _, crop0, wrist, state, state0, depth = inputs
+            targets = wrist[:, 1::2]
+            inputs = (targets, crop0, targets, state[:, 1::2], state0, depth[:, 1::2], wrist[:, ::2])
+        z_paired = model(*inputs)[..., :TASK_DIM].float()
         z_query = z_task[query][:, (CURRENT, WINDOW - 1)]
-        loss_align = ((z_query - z_paired).square().mean(dim=-1) * weight.to(device)).mean(dim=0).sum()
+        weight = weight.to(device, non_blocking=True)
+        error = (z_query - z_paired[:, (0, -1)]).square().mean(dim=-1)
+        loss_align = (error * weight[:, (0, -1)]).mean(dim=0).sum()
 
         paired_rows = torch.where(torch.isin(query, eligible))[0]
         if paired_rows.numel():
             paired_query = query[paired_rows]
-            u_paired = model.propose_pre_tanh(z[paired_query, CURRENT], z_paired[paired_rows, 1].detach()).float()
-            loss_actor_paired = (F.smooth_l1_loss(u_paired, u_target[paired_query, CURRENT])
-                                 + F.mse_loss(u_paired.tanh(), actions[paired_query, CURRENT]))
+            paired_windows = len(paired_query)
+            current, goals = z[paired_query, CURRENT], z_paired[paired_rows, 1:].detach()
+            target, action = u_target[paired_query, CURRENT], actions[paired_query, CURRENT]
+            if goals.shape[1] == 1:
+                goals = goals[:, 0]
+            else:
+                current = current[:, None].expand(-1, goals.shape[1], -1)
+                target = target[:, None].expand(-1, goals.shape[1], -1)
+                action = action[:, None].expand_as(target)
+            u_paired = model.propose_pre_tanh(current, goals).float()
+            paired_actor_mse = F.mse_loss(u_paired.tanh(), action)
+            loss_actor_paired = F.smooth_l1_loss(u_paired, target) + paired_actor_mse
 
-    loss = loss_pred + loss_sig + 0.5 * loss_align + 0.25 * loss_idm + 0.5 * loss_actor + 0.25 * loss_actor_paired
+    loss = (loss_pred + loss_sig + 0.5 * loss_align + 0.25 * loss_idm
+            + same_actor_weight * loss_actor + paired_actor_weight * loss_actor_paired)
     return dict(loss=loss, prediction_mse=task_mse, full_rollout_mse=full_mse,
                 actor_mse=actor_mse, idm_mse=idm_mse, sigreg_loss=loss_sig,
                 loss_actor=loss_actor, loss_actor_paired=loss_actor_paired,
+                paired_actor_mse=paired_actor_mse, align_loss=loss_align, paired_windows=paired_windows,
                 actor_windows=eligible.numel())
 
 
@@ -531,30 +700,78 @@ def _autocast(device):
     return nullcontext()
 
 
+def _loader(data, batch, device, num_workers=None, max_windows=None, *, sampler=None):
+    if max_windows is not None and max_windows < len(data):
+        indices = np.random.default_rng(37).choice(len(data), size=max_windows, replace=False)
+        dataset = Subset(data, indices.tolist())
+    else:
+        dataset = data
+    if num_workers is None:
+        num_workers = (min(8, max(2, (os.cpu_count() or 4) // 2))
+                       if not getattr(data, "preload", False) and len(dataset) >= 1000 else 0)
+    if num_workers and isinstance(data, MixedWindows):
+        data._indices.share_memory_()
+    return DataLoader(dataset, batch_size=batch, shuffle=sampler is None, sampler=sampler, generator=torch.Generator(),
+                      num_workers=num_workers, pin_memory=device == "cuda", persistent_workers=num_workers > 0,
+                      prefetch_factor=2 if num_workers else None)
+
+
+def _aligned_batches(loader, rng, pool):
+    pending = None
+    for inputs in loader:
+        if pool is None:
+            yield inputs, loader.dataset.aligned_batch(inputs["index"], rng, mirrored=inputs.get("mirrored"))
+            continue
+        # A single worker owns the RNG. Queue one batch ahead of the GPU.
+        future = pool.submit(loader.dataset.aligned_batch, inputs["index"], rng, mirrored=inputs.get("mirrored"))
+        if pending is not None:
+            previous, result = pending
+            yield previous, result.result()
+        pending = inputs, future
+    if pending is not None:
+        inputs, result = pending
+        yield inputs, result.result()
+
+
 @torch.no_grad()
-def evaluate(model, reg, data, batch, stats):
+def evaluate(model, reg, data, batch, stats, max_eval_windows=None, num_workers=None):
     model.eval()
     device = stats["action_mean"].device
     total = dict.fromkeys(("loss", "prediction_mse", "full_rollout_mse",
                            "actor_mse", "idm_mse", "sigreg_loss"), 0.0)
-    actor_windows = 0
-    loader = DataLoader(data, batch_size=batch, shuffle=True, generator=torch.Generator().manual_seed(37))
+    actor_windows = paired_windows = 0
+    paired = len(getattr(data, "alignment_episodes", ())) >= 2
+    rng = np.random.default_rng(37)
+    paired_total = dict(paired_actor_mse=0., align_loss=0.)
+    loader = _loader(data, batch, device.type, num_workers, max_eval_windows)
+    loader.generator.manual_seed(37)
+    windows = len(loader.dataset)
     # Reuse the same projections and shuffled batches across validation epochs.
     with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
         torch.manual_seed(37)
         for inputs in loader:
+            reference = data.aligned_batch(inputs["index"], rng) if paired else None
             with _autocast(device):
-                metrics = objective(model, reg, inputs, stats)
+                metrics = objective(model, reg, inputs, stats, reference=reference,
+                                    camera_mode=getattr(data, "camera_mode", "dual"))
+            if reference is not None:
+                paired_windows += metrics["paired_windows"]
+                for key in paired_total:
+                    paired_total[key] += metrics[key].double() * metrics["paired_windows"]
             count = metrics["actor_windows"]
             actor_windows += count
             for key in total:
-                total[key] += metrics[key].item() * (count if key == "actor_mse" else len(inputs["action"]))
-    result = {key: value / (max(actor_windows, 1) if key == "actor_mse" else len(data))
+                total[key] += metrics[key].double() * (count if key == "actor_mse" else len(inputs["action"]))
+    result = {key: value.item() / (max(actor_windows, 1) if key == "actor_mse" else windows)
               for key, value in total.items()}
+    if paired_windows:
+        result.update({key: value.item() / paired_windows for key, value in paired_total.items()})
     if not all(map(math.isfinite, result.values())):
         raise ValueError("验证损失非有限，请检查轨迹与归一化。")
-    result["windows"] = len(data)
+    result["windows"] = windows
     result["control_metric"] = result["prediction_mse"] + 0.5 * result["actor_mse"] + 0.25 * result["idm_mse"]
+    if paired_windows:
+        result["control_metric"] += 0.5 * result["paired_actor_mse"] + 0.25 * result["align_loss"]
     return result
 
 
@@ -700,15 +917,32 @@ def _make_scheduler(optimizer, steps_per_epoch, epochs, last_epoch=-1):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_multiplier, last_epoch=last_epoch)
 
 
+def _model_state_dict(model):
+    return getattr(model, "_orig_mod", model).state_dict()
+
+
 def fit(args, datasets, device, batch, run, signature, exploration):
     trainset, valset, testset = datasets["train"], datasets["val"], datasets.get("test")
+    sampler = None
+    explore_ratio = epoch_windows = None
+    if isinstance(trainset, Windows):
+        explore_ratio = getattr(args, "explore_ratio", None)
+        epoch_windows = getattr(args, "epoch_windows", None)
+        if explore_ratio is not None or epoch_windows is not None or args.balance_yaw:
+            sampler = _WindowSampler(trainset, args.seed, explore_ratio, epoch_windows, args.balance_yaw)
+    epoch_len = len(sampler) if sampler is not None else len(trainset)
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.seed)
     settings = dict(
         modality=args.modality, state_dim=MODALITIES[args.modality], sim2real=args.sim2real,
+        **args.env_options, paired_actor_weight=args.paired_actor_weight, same_actor_weight=args.same_actor_weight,
+        balance_yaw=args.balance_yaw, xyz_jitter=args.xyz_jitter, multi_lookahead_paired=args.multi_lookahead_paired,
         camera_mode=args.camera_mode, mirror_augment=args.mirror_augment,
         success_only=bool(getattr(args, "success_only", False)),
+        explore_ratio=explore_ratio, epoch_windows=epoch_windows,
         lr=args.lr, pretrained=str(args.pretrained.resolve()) if args.pretrained else None,
         real_data=str(args.real_data.resolve()) if args.real_data else None,
         real_ratio=args.real_ratio if args.real_data else None,
@@ -717,15 +951,18 @@ def fit(args, datasets, device, batch, run, signature, exploration):
     if isinstance(trainset, MixedWindows):
         rows = [*trainset.real.rows, *valset.rows]
         settings["real_dataset"] = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:16]
-    model = build_model(dict(version=3, state_dim=settings["state_dim"]))
+    model = build_model(dict(version=3, **settings))
     resume = run / "resume.pt"
     pretrained_stats = None
     if args.pretrained and not resume.exists():
         pretrained_stats = _load_pretrained(model, args.pretrained, args.modality)
     model = model.to(device)
     reg = SIGReg().to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    steps_per_epoch = math.ceil(len(trainset) / batch)
+    adam_options = {}
+    if device == "cuda" and "fused" in inspect.signature(torch.optim.AdamW).parameters:
+        adam_options["fused"] = True
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, **adam_options)
+    steps_per_epoch = math.ceil(epoch_len / batch)
     schedule = dict(steps_per_epoch=steps_per_epoch, epochs=args.epochs)
     scheduler = _make_scheduler(opt, **schedule)
     if resume.exists():
@@ -734,7 +971,9 @@ def fit(args, datasets, device, batch, run, signature, exploration):
         if saved_config["exploration"] != exploration:
             raise ValueError("The exploration cache differs from the one recorded in this checkpoint.")
         legacy = dict(modality="full", state_dim=STATE_DIM, sim2real=False, lr=3e-4, validation_domain="sim",
-                      camera_mode="dual", mirror_augment=False, success_only=False)
+                      camera_mode="dual", mirror_augment=False, success_only=False, **args.env_options,
+                      paired_actor_weight=0.25, same_actor_weight=0.5, multi_lookahead_paired=False,
+                      balance_yaw=False, xyz_jitter=0.)
         changed = [key for key, value in settings.items() if saved_config.get(key, legacy.get(key)) != value]
         if saved_config["dataset"] != signature or changed:
             fields = ", ".join(changed or ["dataset"])
@@ -752,7 +991,11 @@ def fit(args, datasets, device, batch, run, signature, exploration):
             print(message)
             return
         model.load_state_dict(state.pop("model"))
-        opt.load_state_dict(state.pop("optimizer"))
+        optimizer_state = state.pop("optimizer")
+        for group in optimizer_state["param_groups"]:
+            group["fused"] = opt.defaults.get("fused")
+        opt.load_state_dict(optimizer_state)
+        del optimizer_state
         if state["schedule"] == schedule:
             scheduler.load_state_dict(state["scheduler"])
         else:
@@ -763,8 +1006,10 @@ def fit(args, datasets, device, batch, run, signature, exploration):
     else:
         start = 0
         normalization = train_stats(trainset) if args.mirror_augment or pretrained_stats is None else pretrained_stats
-        camera = ("obs/pixels_wrist+proprio" if args.camera_mode == "wrist_only"
+        camera = ("obs/pixels_wrist+proprio" if args.camera_mode != "dual"
                   else "obs/pixels+obs/pixels_wrist+proprio_tactile")
+        if args.camera_mode == "wrist_rgbd":
+            camera = "obs/pixels_wrist+obs/depth_m_wrist+proprio"
         config = dict(
             version=3, dataset=signature, exploration=exploration, history=HISTORY,
             rollout=ROLLOUT, image_size=IMAGE_SIZE, task_dim=TASK_DIM, kin_dim=KIN_DIM,
@@ -782,6 +1027,10 @@ def fit(args, datasets, device, batch, run, signature, exploration):
                      config=config, history=[], best_epoch=0)
     stats = {key: torch.tensor(state["config"][key], device=device) for key in
              ("action_mean", "action_std", "state_mean", "state_std")}
+    if device == "cuda" and args.compile:
+        model = torch.compile(model)
+    loader = _loader(trainset, batch, device, args.num_workers, sampler=sampler)
+    eval_options = dict(max_eval_windows=args.max_eval_windows, num_workers=args.num_workers)
     for epoch in range(start + 1, args.epochs + 1):
         require_space(args, 2 * GB)
         model.train()
@@ -789,42 +1038,51 @@ def fit(args, datasets, device, batch, run, signature, exploration):
         rng = np.random.default_rng(args.seed + epoch)
         if isinstance(trainset, MixedWindows):
             trainset.set_epoch(epoch)
-        loader = DataLoader(trainset, batch_size=batch, shuffle=True,
-                            generator=torch.Generator().manual_seed(args.seed + epoch))
+            trainset.sim.reset_jitter()
+            trainset.real.reset_jitter()
+        else:
+            trainset.reset_jitter()
+        if sampler is not None:
+            sampler.epoch = epoch
+        loader.generator.manual_seed(args.seed + epoch)
+        if loader.persistent_workers and epoch > start + 1:
+            # Match the worker base-seed draw made when a fresh iterator starts.
+            torch.empty((), dtype=torch.int64).random_(generator=loader.generator)
         total, seen = 0., 0
-        for step, inputs in enumerate(loader, start=1):
-            if available_ram() < GIB:
-                raise ValueError("可用内存低于 1 GiB，已暂停训练。")
-            paired = trainset.aligned_batch(inputs["index"], rng, mirrored=inputs.get("mirrored"))
-            opt.zero_grad(set_to_none=True)
-            with _autocast(stats["state_mean"].device):
-                loss = objective(model, reg, inputs, stats, paired, sim2real=args.sim2real,
-                                 camera_mode=trainset.camera_mode)["loss"]
-            if not torch.isfinite(loss):
-                raise ValueError("训练损失非有限。")
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            opt.step()
-            scheduler.step()
-            count = len(inputs["action"])
-            total += count * loss.item()
-            seen += count
-            if step % 100 == 0:
-                print(f"epoch {epoch}/{args.epochs} | {seen}/{len(trainset)} 训练窗口")
-        if seen != len(trainset):
+        with ThreadPoolExecutor(max_workers=1) if device == "cuda" else nullcontext() as pool:
+            for step, (inputs, paired) in enumerate(_aligned_batches(loader, rng, pool), start=1):
+                if available_ram() < GIB:
+                    raise ValueError("可用内存低于 1 GiB，已暂停训练。")
+                opt.zero_grad(set_to_none=True)
+                with _autocast(stats["state_mean"].device):
+                    loss = objective(model, reg, inputs, stats, paired, sim2real=args.sim2real,
+                                     camera_mode=trainset.camera_mode, same_actor_weight=args.same_actor_weight,
+                                     paired_actor_weight=args.paired_actor_weight)["loss"]
+                if not torch.isfinite(loss):
+                    raise ValueError("训练损失非有限。")
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                opt.step()
+                scheduler.step()
+                count = len(inputs["action"])
+                total += count * loss.item()
+                seen += count
+                if step % 100 == 0:
+                    print(f"epoch {epoch}/{args.epochs} | {seen}/{epoch_len} 训练窗口")
+        if seen != epoch_len:
             raise RuntimeError("训练窗口数量不匹配。")
 
-        val = evaluate(model, reg, valset, batch, stats)
+        val = evaluate(model, reg, valset, batch, stats, **eval_options)
         prev_best = state["best_epoch"]
         if not prev_best or val["control_metric"] < state["history"][prev_best - 1]["validation"]["control_metric"]:
             state["best_epoch"] = epoch
-            state["best_model"] = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
+            state["best_model"] = {k: v.detach().to("cpu", copy=True) for k, v in _model_state_dict(model).items()}
         usage = dict(process_peak_rss_gib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2)
         if device == "cuda":
             usage["pytorch_peak_reserved_gib"] = torch.cuda.max_memory_reserved() / GIB
         state["history"].append(dict(epoch=epoch, train_loss=total/seen, windows=seen,
                                      validation=val, device=device, batch=batch, resources=usage))
-        state.update(model={k: v.detach().cpu() for k, v in model.state_dict().items()},
+        state.update(model={k: v.detach().cpu() for k, v in _model_state_dict(model).items()},
                      optimizer=opt.state_dict(), scheduler=scheduler.state_dict(), schedule=schedule)
         require_space(args, 2 * GB)
         save_torch(state, resume)
@@ -836,14 +1094,28 @@ def fit(args, datasets, device, batch, run, signature, exploration):
     if testset is None:
         print(f"最优 epoch {state['best_epoch']} | {run}")
         return
-    model.load_state_dict(state["best_model"])
-    test = evaluate(model, reg, testset, batch, stats)
+    del loader
+    getattr(model, "_orig_mod", model).load_state_dict(state["best_model"])
+    test = evaluate(model, reg, testset, batch, stats, **eval_options)
     report = json.loads((run / "metrics.json").read_text())
     report["test"] = test
     save_metrics(report, run / "metrics.json")
     sync_weights(args, run, state["run_id"], len(state["history"]))
-    print(f"最优 epoch {state['best_epoch']}，全部 {len(testset)} 个测试窗口，"
+    print(f"最优 epoch {state['best_epoch']}，{test['windows']} 个测试窗口，"
           f"prediction MSE {test['prediction_mse']:.5f} | {run}")
+
+
+def _environment_options(root, row, camera_mode):
+    jaka = root.name in ("door_jaka_v1", "door_jaka_v2")
+    options = dict(door_hand="right" if jaka else "left", wrist_gaze_init=jaka,
+                   right_base_layout="legacy", compliant_osc=False, camera_depths=camera_mode == "wrist_rgbd")
+    if "path" in row:
+        with _open_episode(root, row) as episode:
+            for key, default in options.items():
+                options[key] = type(default)(episode.attrs.get(key, default))
+            if camera_mode == "wrist_rgbd" and not (options["camera_depths"] and "obs/depth_m_wrist" in episode):
+                raise ValueError("wrist_rgbd requires obs/depth_m_wrist in the dataset.")
+    return options
 
 
 def train(args):
@@ -856,6 +1128,7 @@ def train(args):
             print("训练计划需要完整的训练、验证和测试轨迹。")
             return
         raise ValueError("未找到完整轨迹，请先运行 ./create_dataset.sh。")
+    args.env_options = _environment_options(args.out, rows[0], args.camera_mode)
     signature = dataset_id(rows)
     run_name = f"{signature}-v3-s{args.seed}"
     if args.modality != "full":
@@ -884,11 +1157,10 @@ def train(args):
         raise ValueError("测试集需要至少一个完整窗口，请先运行 ./create_dataset.sh。")
     if not args.plan and not args.no_explore_cache:
         require_space(args, 2 * GB)
-        explore_options = {}
-        if getattr(args, "jaka_preset", False) or args.out.name == "door_jaka_v1":
-            explore_options.update(door_hand="right", wrist_gaze_init=True)
-        ensure_exploration_cache(args.out, workers=args.explore_workers, **explore_options)
-    extra_rows, exploration = exploration_rows(args.out)
+        ensure_exploration_cache(args.out, workers=args.explore_workers,
+                                 train_episodes=args.explore_train_episodes, val_episodes=args.explore_val_episodes,
+                                 wrist_only=args.camera_mode != "dual", **args.env_options)
+    extra_rows, exploration = exploration_rows(args.out, args.camera_mode)
     for row in extra_rows:
         splits[row["split"]].append(row)
 
@@ -917,29 +1189,36 @@ def train(args):
             raise ValueError(f"{args.real_data / 'episodes'} needs complete real train and validation windows{source}.")
     ram = available_ram()
     device, batch = resources(args, ram)
+    loaded_splits = {split: group for split, group in splits.items()
+                     if counts[split][1] and (split != "val" or not args.real_data)}
+    estimated_bytes, preload = _preload_plan([*loaded_splits.values(), *real_splits.values()], args.camera_mode, ram)
+    mode = "预加载到 RAM" if preload else "按需从 HDF5 读取"
+    print(f"RGB 预加载估算 {estimated_bytes/GIB:.2f} GiB，{mode}", flush=True)
     if args.plan:
         print(f"目标 {args.epochs} 个完整 epoch，{'已有断点' if resume.exists() else '从头训练'}。")
         return
     if counts["train"][1] == 0 or (not args.real_data and any(windows == 0 for _, windows in counts.values())):
         raise ValueError("训练、验证和测试各需至少一个完整窗口。")
 
-    preload = ram >= 20 * GIB
     threads = min(4, torch.get_num_threads())
-    torch.set_num_threads(1 if preload else threads)
-    print("预加载 RGB 轨迹到 RAM" if preload else "按需从 HDF5 读取 RGB", flush=True)
+    torch.set_num_threads(1)
     try:
         datasets = {split: Windows(args.out, group, preload=preload, align=split == "train",
                                    modality=args.modality, camera_mode=args.camera_mode,
+                                   multi_lookahead_paired=args.multi_lookahead_paired,
+                                   xyz_jitter=args.xyz_jitter if split == "train" else 0.,
                                    sim2real_lag=args.sim2real and split == "train",
                                    mirror_augment=args.mirror_augment and split == "train")
-                    for split, group in splits.items() if counts[split][1] and (split != "val" or not args.real_data)}
+                    for split, group in loaded_splits.items()}
         if real_splits:
             real_trainset = Windows(args.real_data, real_splits["train"], preload=preload, align=True,
                                     modality=args.modality, camera_mode=args.camera_mode,
+                                    multi_lookahead_paired=args.multi_lookahead_paired, xyz_jitter=args.xyz_jitter,
                                     sim2real_lag=args.sim2real, mirror_augment=args.mirror_augment)
             datasets["train"] = MixedWindows(datasets["train"], real_trainset, args.real_ratio, seed=args.seed)
             datasets["val"] = Windows(args.real_data, real_splits["val"], preload=preload,
-                                      modality=args.modality, camera_mode=args.camera_mode)
+                                      modality=args.modality, camera_mode=args.camera_mode,
+                                      multi_lookahead_paired=args.multi_lookahead_paired)
     finally:
         torch.set_num_threads(threads)
     run.mkdir(parents=True, exist_ok=True)
@@ -965,9 +1244,17 @@ def main():
     parser.add_argument("--epochs", type=int, default=20, help="目标总轮数，含已完成轮数")
     parser.add_argument("--seed", type=int, default=1000, help="训练种子")
     parser.add_argument("--batch-size", type=int, help="训练批量上限")
+    parser.add_argument("--num-workers", type=int, help="DataLoader 进程数，默认根据数据量与加载模式自动选择")
+    parser.add_argument("--compile", action="store_true", help="在 CUDA 上使用 torch.compile")
+    parser.add_argument("--max-eval-windows", type=int, help="每次验证或测试的最大窗口数，默认全部")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--modality", choices=tuple(MODALITIES), default="full")
     parser.add_argument("--camera-mode", choices=CAMERA_MODES, default="dual")
+    parser.add_argument("--paired-actor-weight", type=float, default=0.25)
+    parser.add_argument("--same-actor-weight", type=float, default=0.50)
+    parser.add_argument("--multi-lookahead-paired", action="store_true")
+    parser.add_argument("--balance-yaw", action="store_true")
+    parser.add_argument("--xyz-jitter", type=float, default=0.)
     parser.add_argument("--mirror-augment", action="store_true")
     parser.add_argument("--success-only", action="store_true", help="仅使用成功回合进行训练与验证，避免失败轨迹导致潜在空间分裂")
     parser.add_argument("--sim2real", action="store_true",
@@ -982,9 +1269,23 @@ def main():
     parser.add_argument("--no-explore-cache", action="store_true", help="跳过探索缓存采集，可复用已有缓存")
     parser.add_argument("--explore-workers", type=int, default=min(8, os.cpu_count() or 4),
                         help="探索缓存采集进程数")
+    parser.add_argument("--explore-train-episodes", type=int, default=96, help="探索缓存训练轨迹数")
+    parser.add_argument("--explore-val-episodes", type=int, default=24, help="探索缓存验证轨迹数")
+    parser.add_argument("--explore-ratio", type=float, help="纯仿真训练每轮探索窗口的目标占比")
+    parser.add_argument("--epoch-windows", type=int, help="纯仿真训练每轮采样窗口数，默认全部")
     args = parser.parse_args()
     if args.epochs < 1 or args.seed < 0 or (args.batch_size is not None and args.batch_size < 2):
         parser.error("轮数必须为正，种子非负，batch 至少为 2。")
+    if args.num_workers is not None and args.num_workers < 0:
+        parser.error("--num-workers 必须非负。")
+    if args.max_eval_windows is not None and args.max_eval_windows < 1:
+        parser.error("--max-eval-windows 必须为正。")
+    if min(args.explore_train_episodes, args.explore_val_episodes) < 0:
+        parser.error("--explore-train-episodes 和 --explore-val-episodes 必须非负。")
+    if args.explore_ratio is not None and not 0 < args.explore_ratio < 1:
+        parser.error("--explore-ratio 必须在 (0, 1) 内。")
+    if args.epoch_windows is not None and args.epoch_windows < 1:
+        parser.error("--epoch-windows 必须为正。")
     if args.plan and args.sync_only:
         parser.error("--plan 和 --sync-only 请分别运行。")
     if args.lr is None:
@@ -993,7 +1294,13 @@ def main():
         parser.error("--lr 必须为有限正数。")
     if not 0 <= args.real_ratio <= 1:
         parser.error("--real-ratio 必须在 [0, 1] 内。")
-    if (not args.multi_handle and not args.legacy and not getattr(args, "jaka_preset", False)
+    if any(not math.isfinite(v) or v < 0 for v in (args.paired_actor_weight, args.same_actor_weight, args.xyz_jitter)):
+        parser.error("Actor weights and XYZ jitter must be finite and nonnegative.")
+    if args.data_root and not any((args.multi_handle, args.legacy, args.jaka_preset, args.jaka_v2)):
+        root = args.data_root.expanduser().resolve()
+        args.multi_handle, args.legacy = root == MULTI_DATA, root == DATA
+        args.jaka_preset, args.jaka_v2 = root == JAKA_DATA, root == JAKA_V2_DATA
+    if (not args.data_root and not args.jaka_v2 and not args.multi_handle and not args.legacy and not args.jaka_preset
             and not any((SCENE_DATA / "episodes").glob("ep_*.h5"))
             and any((MULTI_DATA / "episodes").glob("ep_*.h5"))):
         args.multi_handle = True
@@ -1001,7 +1308,7 @@ def main():
     if args.plan:
         train(args)
     else:
-        with pipeline_lock(args.out):
+        with pipeline_lock(args.out, local=args.data_root is not None):
             train(args)
 
 

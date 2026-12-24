@@ -703,13 +703,28 @@ class JakaZu5DoorAdapter(RealRobotAdapter):
         tcp = _read_sdk_vector(self.rc_client, "get_tcp_position")
         return jaka_tcp_to_world_pose(tcp, **self._base_transform)
 
+    def _read_wrist_wrench(self):
+        """Read raw local N and N·m for a sensor aligned with the TCP axes."""
+        client = self.rc_client
+        if not callable(getattr(client, "get_torque_sensor_data", None)):
+            return None
+        if callable(getattr(client, "get_torque_sensor_mode", None)):
+            if not _sdk_call(client, "get_torque_sensor_mode")[1]:
+                return None
+        # Type 2 leaves gravity and tare compensation to the HAL.
+        error, status, wrench = _sdk_call(client, "get_torque_sensor_data", 2)[1]
+        if error:
+            raise RuntimeError(f"JAKA F/T sensor error {error}, status {status}")
+        return _finite_vector(wrench, 6, "wrist_wrench")
+
     def _publish_robot_state(self):
         pos, quat = self._get_world_pose()
         stamp = self._clock_fn()
         aperture = ((self.config.max_width_m, 0.0) if self.gripper is None
                     else self.gripper.read_state())
         aperture = _finite_vector(aperture, 2, "gripper state")
-        self.sensor_buffer.push_robot_state(stamp, np.concatenate((pos, quat, aperture)))
+        self.sensor_buffer.push_robot_state(stamp, np.concatenate((pos, quat, aperture)),
+                                            wrist_wrench_6d=self._read_wrist_wrench())
 
     def _move_to_home(self) -> None:
         if self._closed:

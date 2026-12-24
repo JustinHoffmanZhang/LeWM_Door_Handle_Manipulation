@@ -1,6 +1,7 @@
 """Receding-horizon iCEM control for the simulated Panda lever door."""
 import argparse
 import contextlib
+import csv
 import json
 import os
 import time
@@ -12,10 +13,10 @@ import torch
 from torch.nn import functional as F
 
 from door_lewm import (CAMERA_MODES, HISTORY, build_robot_state, mirror_door_action, mirror_door_observation,
-                       resize_fixed_crop, resize_wrist, supported_make_env_kwargs)
+                       resize_depth, resize_fixed_crop, resize_wrist, supported_make_env_kwargs)
 from door_planner import make_door_planner
 from door_scenes import SCENES
-from door_v1 import DATA, HORIZON, JAKA_DATA, JAKA_ENV_OPTIONS, MULTI_DATA, SCENE_DATA, records
+from door_v1 import DATA, HORIZON, JAKA_DATA, JAKA_ENV_OPTIONS, JAKA_V2_DATA, MULTI_DATA, SCENE_DATA, records
 from door_v1_train import build_model, dataset_id
 from robot_hal import SafetyConfig, SimDoorAdapter
 
@@ -30,7 +31,7 @@ class DoorCost:
     """Score bounded OSC actions with the frozen, action-conditioned predictor."""
 
     def __init__(self, model, config, device, prior_weight=1.2, proposal_std=0.04, idm_weight=0.5,
-                 camera_mode=None):
+                 camera_mode=None, anchor_weight: float = 0.5, force_weight=0.1, admittance_deadband_n=18.0):
         self.model = model
         self.device = device
         self.v3 = config.get("version", 2) >= 3
@@ -42,6 +43,9 @@ class DoorCost:
         self.prior_weight = prior_weight
         self.proposal_std = proposal_std
         self.idm_weight = idm_weight
+        self.anchor_weight = anchor_weight
+        self.force_weight = force_weight
+        self.admittance_deadband_n = admittance_deadband_n
         self.size = config["image_size"]
         self.rgb_mean = torch.tensor(config["pixel_mean"], device=device)[:, None, None]
         self.rgb_std = torch.tensor(config["pixel_std"], device=device)[:, None, None]
@@ -66,11 +70,17 @@ class DoorCost:
             rgb = self._normalize_rgb(rgb)
             return self.model.encode({"pixels": rgb[:, None]})["emb"][:, 0].float()
 
-    def encode_observations(self, pixels, pixels_wrist, proprio, pad_force=None, wrist_wrench=None, init_obs=None):
+    def encode_observations(self, pixels, pixels_wrist, proprio, pad_force=None, wrist_wrench=None,
+                            init_obs=None, depth_m_wrist=None):
         """Encode a frame or trajectory relative to its initial observation."""
         with torch.inference_mode(), _inference_autocast(self.device):
-            wrist_only = self.camera_mode == "wrist_only"
+            wrist_only = self.camera_mode != "dual"
+            rgbd = self.camera_mode == "wrist_rgbd"
+            if rgbd and depth_m_wrist is None:
+                raise ValueError("wrist_rgbd requires depth_m_wrist")
             if (pixels_wrist if wrist_only else pixels).ndim == 3:
+                if rgbd:
+                    depth_m_wrist = depth_m_wrist[None]
                 if not wrist_only:
                     pixels = pixels[None]
                 pixels_wrist = pixels_wrist[None]
@@ -88,13 +98,19 @@ class DoorCost:
                                               wrist_wrench[frames] if wrist_wrench is not None else None)
                 if init_obs is None:
                     init_obs = dict(crop0=crop[:1], norm_state0=state[:1])
+                extra = ()
+                if rgbd:
+                    depth = resize_depth(depth_m_wrist[frames]).to(self.device)
+                    previous = torch.cat((init_obs.get("prev_wrist", wrist[:1]), wrist[:-1]))
+                    extra = (depth[None], previous[None])
+                    init_obs["prev_wrist"] = wrist[-1:].clone()
                 z = self.model.encode_multimodal(crop[None], init_obs["crop0"], wrist[None],
-                                                 state[None], init_obs["norm_state0"])
+                                                 state[None], init_obs["norm_state0"], *extra)
                 embeddings.append(z[0].float())
             return torch.cat(embeddings)
 
     def make_init_context(self, sample0):
-        if self.camera_mode == "wrist_only":
+        if self.camera_mode != "dual":
             crop0 = self._normalize_rgb(resize_wrist(sample0["pixels_wrist"][None]))
         else:
             crop0 = self._normalize_rgb(resize_fixed_crop(sample0["pixels"][None]))
@@ -105,9 +121,10 @@ class DoorCost:
     def encode_step(self, sample, init_ctx):
         if not self.v3:
             return self.encode(sample["pixels"][None])
-        pixels = None if self.camera_mode == "wrist_only" else sample["pixels"]
+        pixels = None if self.camera_mode != "dual" else sample["pixels"]
         return self.encode_observations(pixels, sample["pixels_wrist"], sample["proprio"],
-                                        sample.get("fingerpad_normal_force"), sample.get("wrist_wrench"), init_ctx)
+                                        sample.get("fingerpad_normal_force"), sample.get("wrist_wrench"), init_ctx,
+                                        sample.get("depth_m_wrist"))
 
     def get_action(self, info, horizon=1, prefix_actions=None):
         """Propose pre-tanh actions after rolling through the unexecuted prefix."""
@@ -118,8 +135,9 @@ class DoorCost:
             z = info["history"].to(self.device)
             past = info["past"].to(self.device)
             goals = info["targets"].to(self.device)
-            if "anchor" in info:
-                goals = goals + 0.5 * (z[:, -1, :self.task_dim] - info["anchor"].to(self.device))[:, None]
+            if self.anchor_weight and "anchor" in info:
+                shift = z[:, -1, :self.task_dim] - info["anchor"].to(self.device)
+                goals = goals + self.anchor_weight * shift[:, None]
             step_offset = 0
             if prefix_actions is not None and prefix_actions.shape[1] > 0:
                 step_offset = prefix_actions.shape[1]
@@ -156,6 +174,17 @@ class DoorCost:
             yield pred[:, 0]
             z = torch.cat((z[:, 1:], pred), dim=1)
 
+    def _force_penalty(self, info, actions):
+        if "force_push_world" not in info or not self.force_weight:
+            return 0.
+        force = torch.as_tensor(info["force_push_world"], device=actions.device, dtype=actions.dtype)
+        if force.ndim == 2:
+            force = force[:, None]
+        norm = force.norm(dim=-1, keepdim=True)
+        direction = torch.where(norm > self.admittance_deadband_n, force / norm.clamp_min(1e-8), 0.)
+        push = (actions[..., :3] * direction.unsqueeze(-2)).sum(-1)
+        return self.force_weight * push.relu().square().mean(-1)
+
     def get_cost(self, info, candidates):
         with torch.inference_mode(), _inference_autocast(self.device):
             goals = info["targets"].flatten(0, 1)
@@ -163,13 +192,14 @@ class DoorCost:
             if not self.v3:
                 for t, prediction in enumerate(self.predict_steps(info, candidates)):
                     lat_cost += (prediction - goals[:, t]).square().mean(-1)
-                return lat_cost.reshape(candidates.shape[:2]).float()
+                return lat_cost.reshape(candidates.shape[:2]).float() + self._force_penalty(info, candidates.tanh())
 
             horizon = candidates.shape[2]
             actions = candidates.tanh()
             z_prev = info["history"].flatten(0, 1)[:, -1]
-            if "anchor" in info:
-                goals = goals + 0.5 * (z_prev[:, :self.task_dim] - info["anchor"].flatten(0, 1))[:, None]
+            if self.anchor_weight and "anchor" in info:
+                shift = z_prev[:, :self.task_dim] - info["anchor"].flatten(0, 1)
+                goals = goals + self.anchor_weight * shift[:, None]
             use_idm = self.idm_weight != 0
             if use_idm:
                 candidates_flat_tanh = actions.flatten(0, 1)
@@ -195,7 +225,7 @@ class DoorCost:
                 cost += self.prior_weight * (actions - prior[:, None]).square().mean(dim=(-1, -2))
             if horizon > 1:
                 cost += 0.02 * (actions[:, :, 1:] - actions[:, :, :-1]).square().mean(dim=(-1, -2))
-            return cost.float()
+            return cost.float() + self._force_penalty(info, actions)
 
 
 def select_target_window(z_curr_task, targets, cursor, horizon, stalled_steps=0):
@@ -221,7 +251,7 @@ def select_target_window(z_curr_task, targets, cursor, horizon, stalled_steps=0)
 
 
 def advance_target_cursor(z_curr_task, targets, cursor, horizon, *, t_close=115, sample=None, state=None,
-                          use_tactile=True):
+                          use_tactile=True, forward_snap: bool = False):
     """Advance one reference frame at a time, with holds and retries around grasping."""
     dists = (targets - z_curr_task).square().mean(dim=-1)
     end = len(targets) - 1
@@ -263,8 +293,114 @@ def advance_target_cursor(z_curr_task, targets, cursor, horizon, *, t_close=115,
             reset = True
     else:
         state["empty_closed"] = 0
+    if forward_snap and not reset and max(0, t_close - 55) <= new_cursor < t_close - 2:
+        hi = min(t_close - 1, new_cursor + 30)
+        best_k = new_cursor + int(dists[new_cursor:hi + 1].argmin().item())
+        if best_k > new_cursor and dists[best_k].item() < dists[new_cursor].item() - 0.10:
+            new_cursor = best_k
     times = torch.arange(new_cursor + 1, new_cursor + 1 + horizon, device=targets.device).clamp_max(end)
     return new_cursor, times, reset
+
+
+def _estimate_t_close(f, length):
+    if "action" in f:
+        closing = f["action"][:length, 6] > 0
+        if "expert_mask" in f:
+            mask = np.asarray(f["expert_mask"], dtype=bool).reshape(-1)
+            closing = closing[:len(mask)] & mask[:len(closing)]
+        starts = np.flatnonzero(closing[:-2] & closing[1:-1] & closing[2:])
+        if starts.size:
+            return int(starts[0])
+    return int(0.58 * (length - 1))
+
+
+def _encode_reference(path, cost, previews=None):
+    with h5py.File(path, "r") as f:
+        if f.attrs.get("split") != "train" or not f.attrs.get("success", False):
+            raise ValueError("目标参考必须来自成功的训练回合。")
+        images = f.get("obs/pixels") if cost.camera_mode != "dual" else f["obs/pixels"]
+        if cost.v3:
+            targets = cost.encode_observations(images, f["obs/pixels_wrist"], f["obs/proprio"],
+                                               f.get("obs/fingerpad_normal_force"), f.get("obs/wrist_wrench"),
+                                               None, f.get("obs/depth_m_wrist"))
+            targets = targets[:, :cost.task_dim]
+        else:
+            targets = torch.cat([cost.encode(images[i:i+8]) for i in range(0, len(images), 8)])
+        if previews is not None:
+            previews.append((images if images is not None else f["obs/pixels_wrist"])[:, ::2, ::2, :])
+        return targets, _estimate_t_close(f, len(targets))
+
+
+def _bank_candidates(root):
+    manifest = root / "manifest.csv"
+    if manifest.is_file():
+        with manifest.open(newline="") as stream:
+            for row in csv.DictReader(stream):
+                if (row["split"] == "train" and row["protocol"] == "expert"
+                        and row["success"].lower() in ("true", "1")
+                        and all(float(row.get(k, 0)) == 0 for k in ("dx_mm", "dy_mm", "height_mm"))
+                        and float(row.get("yaw_deg", 0)) in (0, 10)):
+                    yield root / row["path"]
+    else:
+        yield from sorted((root / "episodes").glob("ep_*.h5"))
+
+
+def _reference_groups(root):
+    groups = {0: {}, 10: {}}
+    scenes = {f"door{i:02d}" for i in range(1, 7)}
+    for path in _bank_candidates(root):
+        if not path.is_file():
+            continue
+        with h5py.File(path, "r") as f:
+            a = f.attrs
+            scene = a.get("scene")
+            if (scene not in scenes or a.get("split") != "train" or a.get("protocol") != "expert"
+                    or not a.get("success", False)):
+                continue
+            for yaw, group in groups.items():
+                if np.array_equal(a.get("placement_xy_mm_yaw_deg_height_mm"), [0, 0, yaw, 0]):
+                    group.setdefault(scene, path)
+        if all(len(group) == len(scenes) for group in groups.values()):
+            break
+    return groups
+
+
+def build_reference_bank(data_root, cost, *, previews=None, default=None):
+    """Use at most one successful training expert per scene and yaw."""
+    root = Path(data_root)
+    groups = _reference_groups(root)
+    if sum(map(len, groups.values())) < 2:
+        path = default or _default_reference(root / "episodes/ep_000000.h5")
+        return [_encode_reference(path, cost, previews)]
+
+    bank = []
+    for yaw, group in groups.items():
+        if not group:
+            continue
+        print(f"Reference yaw {yaw}° | {', '.join(sorted(group))}", flush=True)
+        episodes = [_encode_reference(path, cost, previews if i == 0 else None)
+                    for i, path in enumerate(group.values())]
+        before = min(t for _, t in episodes)
+        if before == 0 and any(t > 0 for _, t in episodes):
+            # Keep a reset frame even when one demonstration closes immediately.
+            before = 1
+        after = min(len(z) - t for z, t in episodes)
+        # Align closing frames without cropping away the actual reset observation.
+        aligned = []
+        for i, (z, t) in enumerate(episodes):
+            approach = np.linspace(0, t, before + 1).round().astype(int)[:-1]
+            indices = np.r_[approach, np.arange(t, t + after)]
+            aligned.append(z[indices])
+            if previews is not None and i == 0:
+                previews[-1] = previews[-1][indices]
+        bank.append((torch.stack(aligned).mean(0), before))
+    return bank
+
+
+def _reference_distances(z0_task, bank):
+    """Squared distances between the live and reference reset task embeddings."""
+    starts = torch.stack([targets[0] for targets, _ in bank])
+    return (starts - z0_task).square().sum(-1)
 
 
 def _default_reference(default):
@@ -273,6 +409,11 @@ def _default_reference(default):
             if episode.attrs.get("split") == "train" and episode.attrs.get("success", False):
                 return default
 
+    root = default.parent.parent
+    if (root / "manifest.csv").is_file():
+        neutral = _reference_groups(root)[0]
+        if neutral:
+            return next(iter(neutral.values()))
     first_success = best_expert = None
     best_distance = float("inf")
     for path in sorted(default.parent.glob("ep_*.h5")):
@@ -295,10 +436,12 @@ def _default_reference(default):
 
 
 def control_paths(reference, checkpoint):
-    data_roots = (JAKA_DATA, DATA, MULTI_DATA, SCENE_DATA)
+    data_roots = (JAKA_DATA, DATA, MULTI_DATA, SCENE_DATA, JAKA_V2_DATA)
     reference_path = Path("episodes/ep_000000.h5")
     data_root = next((root for path in (reference, checkpoint) if path is not None
                       for root in data_roots if path.resolve().is_relative_to(root)), None)
+    if data_root is None and checkpoint is not None:
+        data_root = next((root for root in checkpoint.resolve().parents if (root / "episodes").is_dir()), None)
     if data_root is None:
         if any((JAKA_DATA / "episodes").glob("ep_*.h5")):
             data_root = JAKA_DATA
@@ -311,8 +454,9 @@ def control_paths(reference, checkpoint):
         signature = dataset_id(rows)
         checkpoints = data_root / "full"
         v3_checkpoint = checkpoints / f"{signature}-v3-s1000" / "best.pt"
-        if data_root == JAKA_DATA:
-            wrist_checkpoints = checkpoints.glob(f"{signature}-v3-s1000*wrist_only*/best.pt")
+        if data_root in (JAKA_DATA, JAKA_V2_DATA):
+            mode = "wrist_rgbd" if data_root == JAKA_V2_DATA else "wrist_only"
+            wrist_checkpoints = checkpoints.glob(f"{signature}-v3-s1000*{mode}*/best.pt")
             checkpoint = max((path for path in wrist_checkpoints if path.is_file()),
                              key=lambda path: (path.stat().st_mtime_ns, path), default=v3_checkpoint)
         else:
@@ -322,6 +466,22 @@ def control_paths(reference, checkpoint):
     if reference is None:
         reference = _default_reference(data_root / reference_path)
     return reference, checkpoint
+
+
+def _env_options(args, reference, checkpoint, cfg, camera_mode):
+    jaka = any(path.resolve().is_relative_to(JAKA_DATA) for path in (reference, checkpoint))
+    env_options = dict(JAKA_ENV_OPTIONS) if jaka else dict(door_hand="left", wrist_gaze_init=False)
+    keys = ("door_hand", "wrist_gaze_init", "right_base_layout", "compliant_osc", "camera_depths")
+    if reference.exists() and not all(key in cfg for key in keys):
+        with h5py.File(reference, "r") as episode:
+            env_options.update({key: episode.attrs[key] for key in keys if key in episode.attrs})
+    env_options.update({key: cfg[key] for key in keys if key in cfg})
+    for key in ("door_hand", "wrist_gaze_init"):
+        if (override := getattr(args, key, None)) is not None:
+            env_options[key] = override
+    if camera_mode == "wrist_rgbd":
+        env_options["camera_depths"] = True
+    return env_options
 
 
 @torch.inference_mode()
@@ -335,24 +495,36 @@ def run(args, viewer=None):
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA 不可用，可使用 --device cpu。")
-    args.reference, checkpoint = control_paths(args.reference, args.checkpoint)
-    jaka = any(path.resolve().is_relative_to(JAKA_DATA) for path in (args.reference, checkpoint))
-    env_options = dict(JAKA_ENV_OPTIONS) if jaka else dict(door_hand="left", wrist_gaze_init=False)
-    for key in env_options:
-        if (override := getattr(args, key, None)) is not None:
-            env_options[key] = override
+    reference, checkpoint = control_paths(args.reference, args.checkpoint)
     if not checkpoint.is_file():
         raise ValueError(f"没有找到 {checkpoint}，请等待首轮完成或指定 --checkpoint。")
     saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
     cfg = saved["config"]
     v3 = cfg.get("version", 2) >= 3
-    cameras = (("obs/pixels+obs/pixels_wrist+proprio_tactile", "obs/pixels_wrist+proprio")
+    cameras = (("obs/pixels+obs/pixels_wrist+proprio_tactile", "obs/pixels_wrist+proprio",
+                "obs/pixels_wrist+obs/depth_m_wrist+proprio")
                if v3 else ("obs/pixels",))
     if (cfg["history"], cfg["action_dim"]) != (HISTORY, 7) or cfg["camera"] not in cameras:
         raise ValueError("需要本项目的三帧历史、七维动作模型和对应的观测配置。")
-    camera_mode = "wrist_only" if getattr(args, "wrist_only", False) else cfg.get("camera_mode", "dual")
+    camera_mode = cfg.get("camera_mode", "dual")
+    if getattr(args, "wrist_only", False) and camera_mode != "wrist_rgbd":
+        camera_mode = "wrist_only"
     if camera_mode == "wrist_only" and not v3:
         raise ValueError("The wrist_only camera mode requires a v3 DoorJEPA checkpoint.")
+    wrist_only = camera_mode != "dual"
+    env_options = _env_options(args, reference, checkpoint, cfg, camera_mode)
+    if wrist_only and not viewer:
+        env_options["wrist_only"] = True
+    forward_snap = getattr(args, "forward_snap", None)
+    if forward_snap is None:
+        forward_snap = wrist_only
+    anchor_weight = getattr(args, "anchor_weight", None)
+    if anchor_weight is None:
+        anchor_weight = 0.0 if wrist_only else 0.5
+    mode = getattr(args, "reference_mode", "auto")
+    if mode == "auto":
+        mode = "bank" if wrist_only and args.reference is None else "single"
+    deadband = getattr(args, "admittance_deadband", 18.)
     model = build_model(cfg)
     model.load_state_dict(saved.pop("model"))
     model = model.to(device).eval()
@@ -366,7 +538,9 @@ def run(args, viewer=None):
         for method in methods:
             setattr(model, method, torch.compile(getattr(model, method)))
     cost = DoorCost(model, cfg, device, prior_weight=args.prior_weight,
-                    proposal_std=args.proposal_std, idm_weight=args.idm_weight, camera_mode=camera_mode)
+                    proposal_std=args.proposal_std, idm_weight=args.idm_weight, camera_mode=camera_mode,
+                    anchor_weight=anchor_weight, admittance_deadband_n=deadband,
+                    force_weight=getattr(args, "force_weight", 0.1))
     use_tactile = not getattr(args, "no_tactile", False) and cost.modality == "full"
     mask_tactile = cost.v3 and cost.modality == "full" and getattr(args, "mask_tactile_input", False)
     mirror_policy = getattr(args, "mirror_policy", False)
@@ -376,27 +550,22 @@ def run(args, viewer=None):
             return dict(sample, fingerpad_normal_force=np.zeros(2, dtype=np.float32))
         return sample
 
-    with h5py.File(args.reference, "r") as f:
-        if f.attrs["split"] != "train" or not f.attrs["success"]:
-            raise ValueError("目标参考必须来自成功的训练回合。")
-        images = f.get("obs/pixels") if cost.camera_mode == "wrist_only" else f["obs/pixels"]
-        if cost.v3:
-            targets = cost.encode_observations(images, f["obs/pixels_wrist"], f["obs/proprio"],
-                                               f.get("obs/fingerpad_normal_force"), f.get("obs/wrist_wrench"))
-            targets = targets[:, :cost.task_dim]
-            close_steps = np.flatnonzero(f["action"][:, 6] > 0) if "action" in f else ()
-            t_close = int(close_steps[0]) if len(close_steps) else int(0.58 * (len(targets) - 1))
-        else:
-            targets = torch.cat([cost.encode(images[i:i+8]) for i in range(0, len(images), 8)])
-        if viewer:
-            preview = (images if images is not None else f["obs/pixels_wrist"])[:, ::2, ::2, :]
-    print(f"规划器 {args.planner} | 权重 {checkpoint} | epoch {saved['epoch']} | 目标图像 {args.reference}", flush=True)
+    previews = [] if viewer else None
+    if mode == "bank":
+        bank = build_reference_bank(reference.parent.parent, cost, previews=previews, default=reference)
+    else:
+        bank = [_encode_reference(reference, cost, previews)]
+    print(f"规划器 {args.planner} | 权重 {checkpoint} | epoch {saved['epoch']} | 参考 {mode} ({len(bank)})", flush=True)
     safety_cfg = SafetyConfig(
         max_force_n=getattr(args, "max_force_n", 45.0),
         max_torque_nm=getattr(args, "max_torque_nm", 12.0),
         max_action_delta=getattr(args, "max_action_delta", 0.80),
         deadline_ms=getattr(args, "deadline_ms", 50.0),
         tare_wrench=getattr(args, "tare_wrench", False),
+        enable_admittance=getattr(args, "admittance", True),
+        admittance_gain_per_n=getattr(args, "admittance_gain", 0.025),
+        admittance_deadband_n=deadband,
+        tool_mass_kg=getattr(args, "tool_mass_kg", 0.52),
     )
     results = []
     cancelled = False
@@ -410,10 +579,15 @@ def run(args, viewer=None):
         with SimDoorAdapter(env=raw_env, safety=safety_cfg,
                             abort_on_trip=getattr(args, "safety_abort", False),
                             camera_lag_steps=getattr(args, "sim_camera_lag", 0)) as adapter:
+            if not env_options.get("camera_depths", True):
+                # The legacy HAL reader assumes every RGB camera has a depth stream.
+                from door_task.environment import camera_observation
+                adapter._training_observation = camera_observation
             raw_sample = adapter.reset()
             init_ctx = None
             cursor = 0
             tracker_state = {}
+            recovery = 0
             angle = float(np.rad2deg(raw_env.get_task_state()["door_angle"]))
             def draw(step_count, reference_index, success, terminal):
                 viewer.update(raw_sample, preview[reference_index], scene=args.scene,
@@ -426,20 +600,35 @@ def run(args, viewer=None):
             max_angle = 0.
             for step in range(args.steps):
                 plan_started = time.perf_counter()
-                sample = mirror_door_observation(raw_sample) if mirror_policy else raw_sample
+                # Full-state checkpoints were trained on raw sensor readings.
+                sample = raw_sample
+                if cost.modality != "eef_only" and not safety_cfg.tare_wrench and "wrist_wrench" in sample:
+                    sample = dict(sample, wrist_wrench=adapter.raw_wrench)
+                if mirror_policy:
+                    sample = mirror_door_observation(sample)
                 current_sample = encoder_sample(sample)
                 if step == 0 and cost.v3:
                     init_ctx = cost.make_init_context(current_sample)
                 z_curr = cost.encode_step(current_sample, init_ctx)
                 z = z_curr.repeat(HISTORY, 1) if step == 0 else torch.cat((z[1:], z_curr))
-                if cost.v3:
+                if step == 0:
+                    z0_task = z_curr[0, :cost.task_dim] if cost.v3 else z_curr[0]
+                    distances = _reference_distances(z0_task, bank)
+                    centroid = int(distances.argmin().item())
+                    targets, t_close = bank[centroid]
+                    if viewer:
+                        preview = previews[centroid]
+                if cost.v3 and not recovery:
                     cursor, times, reset = advance_target_cursor(
                         z[-1, :cost.task_dim], targets, cursor, args.horizon,
                         t_close=t_close, sample=sample, state=tracker_state, use_tactile=use_tactile,
+                        forward_snap=forward_snap,
                     )
-                    if reset and hasattr(solver, "previous_elites"):
-                        solver.previous_elites = None
-                else:
+                    if reset:
+                        recovery = 12
+                        if hasattr(solver, "previous_elites"):
+                            solver.previous_elites = None
+                elif not cost.v3:
                     times = torch.arange(step + 1, step + 1 + args.horizon, device=device)
                     times = times.clamp_max(len(targets) - 1)
                 viewer_seconds = 0.0
@@ -452,14 +641,23 @@ def run(args, viewer=None):
                         cancelled = True
                         break
                     viewer_seconds = time.perf_counter() - viewer_started
-                info = dict(history=z[None], past=past[None], targets=targets[times][None])
-                if cost.v3:
-                    info["anchor"] = targets[cursor][None]
-                plan = solver.solve(info, init_action=None if cost.v3 else warm)["actions"]
-                action = plan[0, 0].tanh()
-                if not torch.isfinite(action).all():
-                    raise ValueError(f"{args.planner} 产生非有限动作。")
-                action_np = action.detach().cpu().numpy()
+                if recovery:
+                    action_np = np.array([0., 0.25, 0., 0., 0., 0., -1.], dtype=np.float32)
+                    recovery -= 1
+                else:
+                    info = dict(history=z[None], past=past[None], targets=targets[times][None])
+                    if cost.v3:
+                        info["anchor"] = targets[cursor][None]
+                    if "wrist_wrench" in sample and adapter.guard.force_push_world is not None:
+                        push = adapter.guard.force_push_world
+                        if mirror_policy:
+                            push = push * [-1, 1, 1]
+                        info["force_push_world"] = torch.as_tensor(push, dtype=z.dtype, device=device)[None]
+                    plan = solver.solve(info, init_action=None if cost.v3 else warm)["actions"]
+                    action = plan[0, 0].tanh()
+                    if not torch.isfinite(action).all():
+                        raise ValueError(f"{args.planner} 产生非有限动作。")
+                    action_np = action.detach().cpu().numpy()
                 if mirror_policy:
                     action_np = mirror_door_action(action_np)
                 elapsed_ms = (time.perf_counter() - plan_started - viewer_seconds) * 1000.0
@@ -488,6 +686,8 @@ def run(args, viewer=None):
                           mean_plan_ms=round(safety["mean_plan_ms"], 2),
                           p95_plan_ms=round(safety["p95_plan_ms"], 2),
                           overruns=safety["overruns"], clamped_steps=safety["clamped_steps"],
+                          centroid=centroid, centroid_distances_sq=distances.tolist(),
+                          admittance_steps=safety.get("admittance_steps", 0),
                           force_trips=safety["force_trips"], workspace_trips=safety["workspace_trips"])
             print(json.dumps(result), flush=True)
             results.append(result)
@@ -495,7 +695,9 @@ def run(args, viewer=None):
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(dict(checkpoint=str(checkpoint), epoch=saved["epoch"],
-                                              settings=vars(args), results=results, cancelled=cancelled), default=str, indent=2)+"\n")
+                                              settings=dict(vars(args), reference=reference, reference_mode=mode,
+                                                            anchor_weight=anchor_weight, forward_snap=forward_snap),
+                                              results=results, cancelled=cancelled), default=str, indent=2)+"\n")
 
     if viewer and not cancelled:
         viewer.proceed(finished=True)
@@ -517,6 +719,14 @@ if __name__ == "__main__":
     parser.add_argument("--prior-weight", type=float, default=1.2)
     parser.add_argument("--proposal-std", type=float, default=0.04)
     parser.add_argument("--idm-weight", type=float, default=0.5)
+    parser.add_argument("--reference-mode", choices=("auto", "single", "bank"), default="auto")
+    parser.add_argument("--forward-snap", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--anchor-weight", type=float)
+    parser.add_argument("--force-weight", type=float, default=0.1)
+    parser.add_argument("--admittance", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--admittance-gain", type=float, default=0.025)
+    parser.add_argument("--admittance-deadband", type=float, default=18.0)
+    parser.add_argument("--tool-mass-kg", type=float, default=0.52)
     parser.add_argument("--wrist-only", action="store_true")
     parser.add_argument("--mirror-policy", action="store_true")
     parser.add_argument("--door-hand", choices=("left", "right"))

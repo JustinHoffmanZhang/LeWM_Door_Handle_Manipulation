@@ -1,15 +1,65 @@
-"""Sensor alignment during an actual grasp, without requiring a graphics backend."""
+"""Wrist camera format and sensor alignment during an actual grasp."""
 
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+import h5py
 import numpy as np
 
-from .environment import make_env
+import door_v1
+
+from .environment import camera_observation, make_env
 from .scripted_policy import ScriptedDoorPolicy
 from .sensors import training_observation
 
 
 class TrainingSensorTests(unittest.TestCase):
+    def test_native_wrist_depth(self):
+        env = make_env(camera_obs=True, training_sensors=True, wrist_only=True, camera_depths=True)
+        self.addCleanup(env.close)
+        for obs in (env.reset(), env.step(np.zeros(7))[0]):
+            sample = training_observation(obs)
+            self.assertNotIn("pixels", sample)
+            self.assertEqual(sample["pixels_wrist"].shape, (256, 256, 3))
+            depth = sample["depth_m_wrist"]
+            self.assertEqual(depth.dtype, np.float32)
+            self.assertEqual(depth.shape, (256, 256))
+            self.assertTrue(np.all(np.isfinite(depth) & (depth > 0)))
+
+    def test_native_depth_collection_and_resume(self):
+        for flags in (["--jaka-v2"], ["--jaka", "--camera-depths"]):
+            with self.subTest(flags=flags), TemporaryDirectory() as directory:
+                root = Path(directory) / "external" / "dataset"
+                argv = ["door_v1.py", *flags, "--data-root", str(root), "--episodes", "1"]
+                samples = []
+
+                def capture(obs):
+                    samples.append(training_observation(obs)["depth_m_wrist"].copy())
+                    return camera_observation(obs)
+
+                with (redirect_stdout(StringIO()), patch("sys.argv", argv),
+                      patch.object(door_v1, "HORIZON", 3),
+                      patch.object(door_v1, "disk_free", return_value=100 * door_v1.GB),
+                      patch("door_task.environment.camera_observation", side_effect=capture)):
+                    door_v1.main()
+                    door_v1.main()
+                self.assertEqual(len(samples), 4)
+                self.assertTrue((root / "manifest.csv").is_file())
+                self.assertTrue((root / ".pipeline.lock").is_file())
+                with h5py.File(door_v1.episode_path(root, 0)) as episode:
+                    v2 = "--jaka-v2" in flags
+                    self.assertEqual(episode.attrs["right_base_layout"], "hinge_side" if v2 else "legacy")
+                    self.assertEqual(episode.attrs["compliant_osc"], v2)
+                    self.assertTrue(episode.attrs["camera_depths"])
+                    depth = episode["obs/depth_m_wrist"]
+                    self.assertEqual(depth.shape, (4, 256, 256))
+                    self.assertEqual(depth.dtype, np.float32)
+                    np.testing.assert_array_equal(depth[:], samples)
+
     def test_grasp_and_reset(self):
         env = make_env(training_sensors=True)
         self.addCleanup(env.close)

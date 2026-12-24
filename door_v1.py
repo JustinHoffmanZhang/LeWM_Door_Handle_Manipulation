@@ -1,13 +1,15 @@
-"""Create or extend local door datasets on the Ubuntu system partition."""
+"""Create or extend local door datasets on the project disk or a user-selected volume."""
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 import csv
 import fcntl
+from functools import lru_cache
 from itertools import islice
 import json
 from multiprocessing import get_context
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -36,7 +38,12 @@ MULTI_DATA = DATA.with_name("door_handles_v2")
 MULTI_VERSION = "door-handles-v2"
 JAKA_DATA = DATA.with_name("door_jaka_v1")
 JAKA_VERSION = "door-jaka-right-v1"
-DATASET_VERSIONS = {DATA: VERSION, MULTI_DATA: MULTI_VERSION, JAKA_DATA: JAKA_VERSION}
+JAKA_V2_DATA = PROJECT / "outputs" / "door_jaka_v2"
+JAKA_V2_VERSION = "door-jaka-right-v2"
+DATASET_VERSIONS = {DATA: VERSION, SCENE_DATA: SCENE_VERSION, MULTI_DATA: MULTI_VERSION,
+                    JAKA_DATA: JAKA_VERSION, JAKA_V2_DATA: JAKA_V2_VERSION}
+JAKA_V2_ENV_OPTIONS = dict(door_hand="right", right_base_layout="hinge_side",
+                           wrist_gaze_init=True, compliant_osc=True)
 JAKA_ENV_OPTIONS = dict(door_hand="right", wrist_gaze_init=True)
 TRAIN_HEADROOM = 2 * GB
 
@@ -45,18 +52,38 @@ def storage_options(parser):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--multi-handle", action="store_true")
     modes.add_argument("--legacy", action="store_true", help="使用原有单场景数据和断点")
-    modes.add_argument("--jaka-preset", action="store_true", help="使用右侧门把手和腕部相机初始姿态")
-    parser.add_argument("--max-gb", type=int, default=120, choices=range(1, 121),
-                        metavar="1..120", help="整个项目的容量上限，十进制 GB")
-    parser.add_argument("--reserve-gb", type=int, default=30, help="Ubuntu 系统盘保留空间，最低 30 GB")
+    modes.add_argument("--jaka-preset", "--jaka", action="store_true", help="使用右侧门把手和腕部相机初始姿态")
+    modes.add_argument("--jaka-v2", action="store_true", help="右门铰链侧布局、柔顺控制和腕部 RGB-D")
+    parser.add_argument("--data-root", type=Path, help="自定义数据目录（可跨盘）")
+    parser.add_argument("--max-gb", type=int, default=120,
+                        help="项目或自定义数据目录的容量上限，十进制 GB（默认 120）")
+    parser.add_argument("--reserve-gb", type=int, default=30, help="数据盘保留空间（默认 30 GB，项目模式最低 30 GB）")
     parser.add_argument("--plan", action="store_true", help="查看实际资源与计划")
 
 
 def setup(args):
-    if args.jaka_preset:
-        args.out = JAKA_DATA
+    if getattr(args, "jaka_v2", False):
+        args.preset = JAKA_V2_DATA
+    elif args.jaka_preset:
+        args.preset = JAKA_DATA
     else:
-        args.out = MULTI_DATA if args.multi_handle else DATA if args.legacy else SCENE_DATA
+        args.preset = MULTI_DATA if args.multi_handle else DATA if args.legacy else SCENE_DATA
+    args.out = args.preset
+    if args.max_gb < 1:
+        raise ValueError("--max-gb 必须为正。")
+    if getattr(args, "data_root", None) is not None:
+        args.out = args.data_root.expanduser().resolve()
+        if args.out in DATASET_VERSIONS and args.out != args.preset:
+            raise ValueError("数据目录与选择的采集模式不匹配。")
+        if args.reserve_gb < 0:
+            raise ValueError("--reserve-gb 必须非负。")
+        for name in ("episodes", "manifest.csv.partial", "alignment.gif", ".pipeline.lock", "full"):
+            if (args.out / name).is_symlink():
+                raise ValueError(f"拒绝写入符号链接：{args.out / name}")
+        print(f"数据盘可用 {disk_free(args.out)/GB:.2f} GB，数据目录 {args.out}")
+        return
+    if args.max_gb > 120:
+        raise ValueError("项目容量上限为 120 GB，可用 --data-root 指定独立数据目录。")
     if args.reserve_gb < 30:
         raise ValueError("--reserve-gb 最低为 30 GB。")
     for path in (PROJECT, PROJECT / ".git", DATA, args.out.parent, args.out, args.out / "episodes", args.out / "full"):
@@ -68,17 +95,18 @@ def setup(args):
           f"上限 {args.max_gb} GB，系统保留 {args.reserve_gb} GB，可用 RAM {available_ram()/GIB:.1f} GiB")
 
 
-def project_bytes():
+def project_bytes(root=PROJECT):
     # du counts allocated filesystem blocks, including hidden Git objects and the virtual environment.
-    return int(subprocess.check_output(["du", "-sx", "-B1", PROJECT]).split()[0])
+    return int(subprocess.check_output(["du", "-sx", "-B1", root]).split()[0])
 
 
 @contextmanager
-def pipeline_lock(root):
+def pipeline_lock(root, *, local=False):
     root.mkdir(parents=True, exist_ok=True)
     # Reuse the pilot lock so older running collectors also protect the shared disk budget.
-    DATA.mkdir(parents=True, exist_ok=True)
-    with (DATA / ".pipeline.lock").open("a") as lock:
+    lock_root = root if local or root not in DATASET_VERSIONS else DATA
+    lock_root.mkdir(parents=True, exist_ok=True)
+    with (lock_root / ".pipeline.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -110,8 +138,9 @@ def disk_free(path):
 
 def require_space(args, extra):
     if disk_free(args.out) < args.reserve_gb * GB + extra:
-        raise ValueError(f"空间不足，系统盘需保留 {args.reserve_gb} GB，操作另需 {extra/GB:.2f} GB。")
-    if project_bytes() + extra > args.max_gb * GB:
+        raise ValueError(f"空间不足，数据盘需保留 {args.reserve_gb} GB，操作另需 {extra/GB:.2f} GB。")
+    used = project_bytes(args.out) if getattr(args, "data_root", None) is not None else project_bytes()
+    if used + extra > args.max_gb * GB:
         raise ValueError(f"项目即将达到 {args.max_gb} GB 上限，已有完整文件可复用。")
 
 
@@ -129,30 +158,61 @@ def episode_path(root, index):
     return root / "episodes" / f"ep_{index:06d}.h5"
 
 
-def handle_placement(index, seed):
-    # Independent balanced permutations per scene and 100-episode block.
-    rng = np.random.default_rng([seed-index, index % 10, index // 1000])
-    slot = index // 10 % 100
+@lru_cache(maxsize=32)
+def _placement_block(base_seed, scene, block):
+    # Each scene reuses the same four permutations for 100 episodes.
+    rng = np.random.default_rng([base_seed, scene, block])
     grids = ((-40,-20,0,20,40), (-40,-20,0,20,40), (-20,-10,0,10,20), (-40,-20,0,20,40))
-    return [int(rng.permutation(np.repeat(grid,20))[slot]) for grid in grids]
+    return [rng.permutation(np.repeat(grid, 20)) for grid in grids]
+
+
+def handle_placement(index, seed):
+    permutations = _placement_block(seed - index, index % 10, index // 1000)
+    return [int(values[index // 10 % 100]) for values in permutations]
+
+
+def collection_options(args):
+    # The preset determines the data schema even when the destination is moved.
+    preset = getattr(args, "preset", args.out)
+    options = dict(JAKA_V2_ENV_OPTIONS if preset == JAKA_V2_DATA else
+                   JAKA_ENV_OPTIONS if preset == JAKA_DATA else {})
+    options.setdefault("right_base_layout", "legacy")
+    options.setdefault("compliant_osc", False)
+    options["camera_depths"] = preset != JAKA_DATA
+    for name in ("right_base_layout", "compliant_osc", "camera_depths"):
+        if getattr(args, name, None) is not None:
+            options[name] = getattr(args, name)
+    return options
+
+
+def frame_bound(args):
+    if getattr(args, "preset", args.out) in (JAKA_DATA, JAKA_V2_DATA):
+        return WRIST_FRAME_BOUND + (256 * 256 * 4 if collection_options(args)["camera_depths"] else 0)
+    return FRAME_BOUND
 
 
 def collect_one(path, index, seed, args):
     from door_task import make_env
-    from door_task.environment import TASK_STATE_FIELDS, wrist_rgb_observation
+    from door_task.environment import TASK_STATE_FIELDS, camera_observation
     from door_task.scripted_policy import ScriptedDoorPolicy
-    from door_task.sensors import training_observation
 
     scene = None if args.legacy else scene_for(index)
-    placement = handle_placement(index, seed) if args.out in (MULTI_DATA, JAKA_DATA) else None
-    wrist_only = args.out == JAKA_DATA
-    env_options = JAKA_ENV_OPTIONS if wrist_only else {}
-    camera_options = dict(wrist_only=True, camera_depths=False) if wrist_only else {}
-    frame_bound = WRIST_FRAME_BOUND if wrist_only else FRAME_BOUND
-    observe = wrist_rgb_observation if wrist_only else training_observation
+    preset = getattr(args, "preset", args.out)
+    wrist_only = preset in (JAKA_DATA, JAKA_V2_DATA)
+    placement = handle_placement(index, seed) if wrist_only or preset == MULTI_DATA else None
+    env_options = collection_options(args)
+    bound = frame_bound(args)
+
+    def observe(obs):
+        sample = camera_observation(obs)
+        # Older dual-camera episodes use H x W x 1. Preserve that default.
+        if not wrist_only and getattr(args, "camera_depths", None) is True:
+            sample["depth_m_wrist"] = sample["depth_m_wrist"].squeeze(-1)
+        return sample
+
     env = make_env(handle_height_offset=placement[3]/1000 if placement else None,
                    scene=scene.name if scene else None, training_sensors=True, camera_obs=True,
-                   randomize_placement=True, seed=seed, horizon=HORIZON, **env_options, **camera_options)
+                   randomize_placement=True, seed=seed, horizon=HORIZON, wrist_only=wrist_only, **env_options)
     try:
         if placement:
             x, y, yaw, height = placement
@@ -173,7 +233,7 @@ def collect_one(path, index, seed, args):
                                hinge_xyz_m=policy.hinge, hinge_axis=policy.hinge_axis)
             if scene:
                 f.attrs.update(scene=scene.name, scene_config=json.dumps(asdict(scene), sort_keys=True))
-            f.attrs.update(version=DATASET_VERSIONS.get(args.out, SCENE_VERSION), index=index, seed=seed,
+            f.attrs.update(version=DATASET_VERSIONS.get(preset, SCENE_VERSION), index=index, seed=seed,
                            split=scene.split if scene else split_for(index),
                            protocol=variant, control_hz=env.control_freq, randomize=True,
                            initial_handle_xyz_m=obs["handle_pos"], mechanism="downward_lever_slide_v1",
@@ -187,7 +247,7 @@ def collect_one(path, index, seed, args):
                                if wrist_only and key == "pixels_wrist" else dict(compression="lzf"))
                 stream = frames.create_dataset(key, shape=(HORIZON+1, *arr.shape),
                                                maxshape=(None, *arr.shape), dtype=arr.dtype,
-                                               chunks=(1 if arr.ndim == 3 else 32, *arr.shape),
+                                               chunks=(1 if arr.ndim >= 2 else 32, *arr.shape),
                                                shuffle=arr.dtype.itemsize > 1, **compression)
                 stream[0] = arr
                 streams[key] = stream
@@ -207,14 +267,18 @@ def collect_one(path, index, seed, args):
                     action = np.r_[-0.12 * policy.lever_axis, np.zeros(3), 1.0]
                     stage = "early_pull"
                     probe_steps += 1
+                    if policy.smooth_align and probe_steps == 10:
+                        # Resume the turn ramp from rest after ten overridden commands.
+                        policy.stage_steps = 0
+                        policy.integral.fill(0)
                 obs, _, done, info = env.step(action)
                 actions[t], stages[t] = action, stage.encode()
                 for key, value in observe(obs).items():
                     streams[key][t+1] = value
                 truth[t+1] = obs["task_state"]
                 events[t] = json.dumps([info["events"], info["physics_events"]])
-                if t % 16 == 0 and disk_free(args.out) < args.reserve_gb * GB + 17 * frame_bound + TRAIN_HEADROOM:
-                    raise ValueError("系统盘余量不足，已保留此前完成的回合。")
+                if t % 16 == 0 and disk_free(args.out) < args.reserve_gb * GB + 17 * bound + TRAIN_HEADROOM:
+                    raise ValueError("数据盘余量不足，已保留此前完成的回合。")
                 if done or info["success"]:
                     break
             steps = t + 1
@@ -228,33 +292,51 @@ def collect_one(path, index, seed, args):
         env.close()
 
 
-def episode_record(path, root, *, partial=False):
+def episode_record(path, root, *, partial=False, options=None):
     with h5py.File(path, "r") as f:
-        legacy = root == DATA
-        version = DATASET_VERSIONS.get(root, SCENE_VERSION)
-        if f.attrs.get("version") != version:
+        attrs = f.attrs
+        version = DATASET_VERSIONS.get(root, attrs.get("version"))
+        legacy = version == VERSION
+        if version not in DATASET_VERSIONS.values() or attrs.get("version") != version:
             raise ValueError(f"不支持的数据版本: {path}")
-        if root == JAKA_DATA and any(f.attrs.get(key) != value for key, value in JAKA_ENV_OPTIONS.items()):
+        if version in (JAKA_VERSION, JAKA_V2_VERSION) and any(
+                attrs.get(key) != value for key, value in JAKA_ENV_OPTIONS.items()):
             raise ValueError(f"JAKA 环境配置不匹配：{path}")
-        n = int(f.attrs["steps"])
-        if n < 3 or f["action"].shape != (n, 7) or any(
-            ds.shape[0] != n + 1 for ds in (*f["obs"].values(), f["diagnostics"])
-        ):
+        if options is not None:
+            defaults = dict(right_base_layout="legacy", compliant_osc=False, camera_depths=version != JAKA_VERSION)
+            if any(attrs.get(k, defaults.get(k)) != v for k, v in options.items()):
+                raise ValueError(f"已有回合与采集配置不匹配：{path}")
+        row = {k: attrs[k] for k in ("index", "seed", "split", "protocol", "steps", "success")}
+        n = int(row["steps"])
+        # Read metadata only. Constructing high-level Dataset objects for every
+        # sensor adds significant contention on h5py's process-wide lock.
+        obs = f["obs"]
+        if version == JAKA_V2_VERSION and not attrs.get("camera_depths", False):
+            raise ValueError(f"JAKA v2 缺少深度数据：{path}")
+        if version in (JAKA_VERSION, JAKA_V2_VERSION):
+            depth = obs.get("depth_m_wrist")
+            enabled = attrs.get("camera_depths", version == JAKA_V2_VERSION)
+            if enabled != (depth is not None) or (depth is not None and (
+                    depth.shape != (n + 1, 256, 256) or depth.dtype != np.float32)):
+                raise ValueError(f"腕部深度格式不匹配：{path}")
+        if (n < 3 or h5py.h5d.open(f.id, b"action").shape != (n, 7)
+                or h5py.h5d.open(f.id, b"diagnostics").shape[0] != n + 1
+                or any(h5py.h5d.open(obs.id, name).shape[0] != n + 1 for name in obs.id)):
             raise ValueError(f"轨迹长度错误: {path}")
-        row = {k: f.attrs[k] for k in ("index", "seed", "split", "protocol", "steps", "success")}
         index = int(row["index"])
         expected_split = split_for(index)
         if not legacy:
             scene = scene_for(index)
-            row["scene"] = f.attrs["scene"]
+            row["scene"] = attrs["scene"]
             config = asdict(scene)
-            if root in (MULTI_DATA, JAKA_DATA):
+            if version in (MULTI_VERSION, JAKA_VERSION, JAKA_V2_VERSION):
                 placement = handle_placement(index, int(row["seed"]))
-                np.testing.assert_array_equal(f.attrs["placement_xy_mm_yaw_deg_height_mm"], placement)
+                if not np.array_equal(attrs["placement_xy_mm_yaw_deg_height_mm"], placement):
+                    raise ValueError(f"把手位置不匹配：{path}")
                 config["height_offset"] = placement[3]/1000
                 row.update(version=version, dx_mm=placement[0], dy_mm=placement[1],
                            yaw_deg=placement[2], height_mm=placement[3])
-            if row["scene"] != scene.name or json.loads(f.attrs["scene_config"]) != config:
+            if row["scene"] != scene.name or json.loads(attrs["scene_config"]) != config:
                 raise ValueError(f"场景配置不匹配：{path}")
             expected_split = scene.split
         final = path.with_suffix("") if partial else path
@@ -263,8 +345,17 @@ def episode_record(path, root, *, partial=False):
         return dict(path=str(final.relative_to(root)), **row)
 
 
-def records(root):
-    return [episode_record(path, root) for path in sorted((root / "episodes").glob("ep_*.h5"))]
+def records(root, *, args=None):
+    options = None
+    if args is not None:
+        options = collection_options(args)
+        options["version"] = DATASET_VERSIONS.get(getattr(args, "preset", root), SCENE_VERSION)
+
+    paths = sorted((root / "episodes").glob("ep_*.h5"))
+    if len(paths) > 64:
+        with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 4)) as pool:
+            return list(pool.map(lambda path: episode_record(path, root, options=options), paths))
+    return [episode_record(path, root, options=options) for path in paths]
 
 
 def write_manifest(root, rows):
@@ -278,31 +369,44 @@ def write_manifest(root, rows):
 
 def collect(args):
     directory = args.out / "episodes"
-    directory.mkdir(exist_ok=True)
-    rows = records(args.out)
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = records(args.out, args=args)
     used = sum((args.out / row["path"]).stat().st_size for row in rows)
     for row in rows:
         if row["seed"] != args.seed + row["index"]:
             raise ValueError("已有数据与 --seed 不匹配，请使用采集时的起始种子。")
 
-    def finish(temp):
-        nonlocal used
-        row = episode_record(temp, args.out, partial=True)
-        path = args.out / row["path"]
-        temp.replace(path)
-        used += path.stat().st_size
-        rows.append(row)
+    missing = [index for index in range(args.episodes) if not episode_path(args.out, index).exists()]
+    saved = args.episodes - len(missing)
+    unsaved = 0
+    progress_interval = 1 if args.episodes <= 1000 else 25
+
+    def flush_manifest():
+        nonlocal unsaved
         rows.sort(key=lambda row: row["index"])
         write_manifest(args.out, rows)
-        print(f"已保存 {path.name}，数据共 {used/GIB:.3f} GiB", flush=True)
+        unsaved = 0
 
-    missing = [index for index in range(args.episodes) if not episode_path(args.out, index).exists()]
+    def finish(temp):
+        nonlocal used, saved, unsaved
+        row = episode_record(temp, args.out, partial=True)
+        path = args.out / row["path"]
+        size = temp.stat().st_size
+        temp.replace(path)
+        rows.append(row)
+        unsaved += 1
+        used += size
+        saved += 1
+        if unsaved >= 50:
+            flush_manifest()
+        if saved % progress_interval == 0 or saved == args.episodes:
+            print(f"已保存 {saved}/{args.episodes}，数据共 {used/GIB:.3f} GiB", flush=True)
+
     workers = min(args.workers, len(missing))
     if not workers:
         write_manifest(args.out, rows)
         return
-    frame_bound = WRIST_FRAME_BOUND if args.out == JAKA_DATA else FRAME_BOUND
-    upper = (HORIZON + 2) * frame_bound
+    upper = (HORIZON + 2) * frame_bound(args)
     executor = (ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
                 if workers > 1 else nullcontext())
     indices = iter(missing)
@@ -325,7 +429,6 @@ def collect(args):
                 for index, temp in zip(batch, paths):
                     partials.add(temp)
                     seed = args.seed + index
-                    print(f"采集 {index+1}/{args.episodes}，seed={seed}，{protocol(index, args.legacy)}", flush=True)
                     if pool is None:
                         collect_one(temp, index, seed, args)
                         finish(temp)
@@ -345,6 +448,8 @@ def collect(args):
             if error is not None:
                 raise error
     finally:
+        if unsaved:
+            flush_manifest()
         # The executor has stopped writing before interrupted episodes are removed.
         for temp in partials:
             temp.unlink(missing_ok=True)
@@ -353,7 +458,7 @@ def collect(args):
 def inspect(args):
     require_space(args, 32 * 1024**2)
     from PIL import Image, ImageDraw
-    rows = records(args.out)
+    rows = records(args.out, args=args)
     if not rows:
         raise ValueError("没有完整轨迹。请先运行 ./create_dataset.sh。")
     # Display a complete episode using at most 32 frames in memory.
@@ -407,6 +512,9 @@ def remove_old_data():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     storage_options(parser)
+    parser.add_argument("--right-base-layout", choices=("legacy", "hinge_side"))
+    parser.add_argument("--compliant-osc", action="store_true", default=None)
+    parser.add_argument("--camera-depths", action=argparse.BooleanOptionalAction)
     parser.add_argument("--episodes", type=int, default=1000, help="目标总回合数，含已有轨迹")
     parser.add_argument("--workers", type=int, default=1, help="并行采集进程数")
     parser.add_argument("--seed", type=int, default=1000)
@@ -414,19 +522,25 @@ def main():
     parser.add_argument("--replace-old-data", action="store_true")
     parser.add_argument("--explore-cache", action="store_true", help="生成离策略探索和恢复轨迹缓存")
     args = parser.parse_args()
+    if args.jaka_v2 and args.camera_depths is False:
+        parser.error("--jaka-v2 requires wrist depth")
+    if args.data_root is not None and args.replace_old_data:
+        parser.error("--replace-old-data cannot be used with --data-root")
+    if args.explore_cache and (args.jaka_v2 or args.compliant_osc or args.right_base_layout == "hinge_side"):
+        parser.error("The exploration cache does not support hinge-side or compliant environments")
     if args.replace_old_data and (not args.multi_handle or args.inspect or args.plan):
         parser.error("--replace-old-data requires --multi-handle collection")
     if min(args.episodes, args.workers) < 1 or args.seed < 0:
         parser.error("回合数和进程数必须为正，种子非负。")
     setup(args)
     if args.plan:
-        rows = records(args.out)
+        rows = records(args.out, args=args)
         print(f"已有 {len(rows)} 条完整轨迹，目标 {args.episodes} 条，采集进程 {args.workers}，数据目录 {args.out}")
         if rows:
             avg = sum((args.out / row["path"]).stat().st_size for row in rows) / len(rows)
             print(f"按已有轨迹均值 {avg/10**6:.1f} MB 估算，目标数据约 {avg*args.episodes/GB:.1f} GB。")
         return
-    with pipeline_lock(args.out):
+    with pipeline_lock(args.out, local=args.data_root is not None):
         if args.replace_old_data:
             # Verify a complete new episode before freeing the legacy raw data.
             from copy import copy
@@ -440,7 +554,7 @@ def main():
             from door_lewm import ensure_exploration_cache
 
             require_space(args, 2 * GB)
-            env_options = JAKA_ENV_OPTIONS if args.out == JAKA_DATA else {}
+            env_options = JAKA_ENV_OPTIONS if args.preset == JAKA_DATA else {}
             print(f"探索轨迹缓存 {ensure_exploration_cache(args.out, **env_options)}")
         inspect(args)
 

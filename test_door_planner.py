@@ -17,11 +17,13 @@ from stable_worldmodel.protocols import Actionable
 
 import door_v1
 import door_v1_train
-from CEM_Control import DoorCost, _inference_autocast, advance_target_cursor, control_paths, run, select_target_window
+from CEM_Control import (DoorCost, _env_options, _estimate_t_close, _inference_autocast, _reference_distances,
+                         advance_target_cursor, build_reference_bank, control_paths, run, select_target_window)
 from door_lewm import (EXPLORE_VERSION, HISTORY, IMAGE_SIZE, MODALITIES, PIXEL_MEAN, PIXEL_STD, STATE_COLUMNS,
                        STATE_DIM, TASK_DIM, TOTAL_DIM, DoorJEPA, _cache_is_complete, augment_rgb_triplet,
-                       build_robot_state, episode_progress, mirror_door_action, mirror_door_observation, mirror_robot_state,
-                       normalize_rgb, quat_xyzw_to_rot6d, resize_fixed_crop, resize_wrist, supported_make_env_kwargs)
+                       build_robot_state, ensure_exploration_cache, episode_progress, mirror_door_action,
+                       mirror_door_observation, mirror_robot_state,
+                       normalize_rgb, quat_xyzw_to_rot6d, resize_depth, resize_fixed_crop, resize_wrist, supported_make_env_kwargs)
 from door_planner import make_door_planner
 from door_v1_train import (CURRENT, WINDOW, MixedWindows, Windows, _load_pretrained, build_model, load_real_rows,
                            objective, train_stats)
@@ -170,6 +172,53 @@ class TestDoorReflection(unittest.TestCase):
 
 
 class TestExplorationOptions(unittest.TestCase):
+    def test_wrist_only_collection_and_cache_compatibility(self):
+        from door_task import make_env
+
+        def short_episode(**kwargs):
+            return make_env(**dict(kwargs, horizon=2))
+
+        with (TemporaryDirectory() as directory, patch("door_task.make_env", side_effect=short_episode) as factory,
+              patch("door_lewm.resize_fixed_crop") as crop, redirect_stdout(StringIO())):
+            options = dict(train_episodes=1, val_episodes=0, workers=1, wrist_only=True)
+            path = ensure_exploration_cache(directory, **options)
+            crop.assert_not_called()
+            with h5py.File(path, "r") as cache:
+                self.assertTrue(cache.attrs["wrist_only"])
+                self.assertEqual(set(cache["episodes/ep_0000"]), {"wrist_pixels", "state", "action", "expert_mask"})
+            self.assertTrue(_cache_is_complete(path, 1, wrist_only=True))
+            self.assertFalse(_cache_is_complete(path, 2, wrist_only=True))
+            self.assertFalse(_cache_is_complete(path, 1))
+            with h5py.File(path, "r+") as cache:
+                del cache.attrs["wrist_only"]
+                ep = cache["episodes/ep_0000"]
+                ep["crop_pixels"] = ep["wrist_pixels"]
+            self.assertEqual(ensure_exploration_cache(directory, **options), path)
+            factory.assert_called_once()
+            with h5py.File(path, "r+") as cache:
+                del cache["episodes/ep_0000/wrist_pixels"]
+            self.assertFalse(_cache_is_complete(path, 1, wrist_only=True))
+
+    def test_native_depth_cache_tracks_placement_and_environment(self):
+        from door_task import make_env
+
+        options = dict(door_v1.JAKA_V2_ENV_OPTIONS, wrist_only=True, camera_depths=True)
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            root = Path(directory)
+            (root / "episodes").mkdir()
+            with h5py.File(root / "episodes/ep_000000.h5", "w") as episode:
+                episode.attrs["placement_xy_mm_yaw_deg_height_mm"] = [0, 0, 0, 0]
+            with patch("door_task.make_env", side_effect=lambda **kw: make_env(**dict(kw, horizon=2))) as factory:
+                path = ensure_exploration_cache(root, train_episodes=1, val_episodes=0, workers=1, **options)
+            self.assertIsNotNone(factory.call_args.kwargs["handle_height_offset"])
+            self.assertTrue(_cache_is_complete(path, 1, multi=True, **options))
+            for changed in (dict(right_base_layout="legacy"), dict(compliant_osc=False), dict(camera_depths=False)):
+                self.assertFalse(_cache_is_complete(path, 1, **(options | changed)))
+            with h5py.File(path) as cache:
+                depth = cache["episodes/ep_0000/depth_m_wrist"]
+                self.assertEqual(depth.shape, (3, 256, 256))
+                self.assertEqual(depth.dtype, np.float32)
+
     def test_factory_options_respect_explicit_and_forwarded_signatures(self):
         from door_task.environment import DoorHandleEnv, make_env
 
@@ -229,6 +278,44 @@ class TestEpisodeProgress(unittest.TestCase):
 
 
 class TestTrainingSplits(unittest.TestCase):
+    def test_preload_budget_counts_all_splits_and_cameras(self):
+        ram = 20 * door_v1.GIB
+        frames = int(ram * 0.45) // (IMAGE_SIZE * IMAGE_SIZE * 3)
+        train = [dict(steps=frames - 1)]
+        plan = door_v1_train._preload_plan
+        self.assertTrue(plan([train], "wrist_only", ram)[1])
+        self.assertFalse(plan([train, [dict(steps=WINDOW)]], "wrist_only", ram)[1])
+        self.assertFalse(plan([train], "dual", ram)[1])
+        self.assertFalse(plan([[dict(steps=WINDOW)]], "wrist_only", ram - 1)[1])
+
+    def test_evaluation_caps_windows_reproducibly(self):
+        data = [dict(action=i) for i in range(31)]
+        seen = []
+
+        def metrics(model, reg, inputs, stats, **kwargs):
+            seen.extend(inputs["action"].tolist())
+            keys = ("loss", "prediction_mse", "full_rollout_mse", "actor_mse", "idm_mse", "sigreg_loss")
+            return dict.fromkeys(keys, torch.tensor(1.0)) | dict(actor_windows=len(inputs["action"]))
+
+        with patch.object(door_v1_train, "objective", side_effect=metrics):
+            for limit in (7, 7, None):
+                result = door_v1_train.evaluate(torch.nn.Identity(), None, data, 3,
+                                                dict(action_mean=torch.zeros(7)), max_eval_windows=limit)
+                self.assertEqual(result["windows"], limit or len(data))
+                self.assertEqual(result["loss"], 1.0)
+        self.assertEqual(len(set(seen[:7])), 7)
+        self.assertEqual(seen[:7], seen[7:14])
+        self.assertCountEqual(seen[14:], range(len(data)))
+
+    def test_compiled_weights_load_into_uncompiled_model(self):
+        model = torch.nn.Linear(3, 2)
+        wrapped = torch.nn.Module()
+        wrapped._orig_mod = model
+        for module in (model, wrapped):
+            weights = door_v1_train._model_state_dict(module)
+            self.assertEqual(set(weights), {"weight", "bias"})
+            torch.nn.Linear(3, 2).load_state_dict(weights)
+
     def test_success_only_filters_training_and_validation_but_preserves_test(self):
         splits = ("train", "val", "test")
         success, failure = [
@@ -286,6 +373,61 @@ class TestRealWindows(unittest.TestCase):
             obs["proprio"] = proprio
             file["action"] = np.broadcast_to(np.arange(steps, dtype=np.float32)[:, None], (steps, 7))
 
+    def test_rgbd_windows_jitter_retry_mask_and_paired_goals(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i in range(2):
+                self.write_episode(root, i, 10, split="train")
+                with h5py.File(root / "episodes" / f"ep_{i:06d}.h5", "r+") as f:
+                    f.attrs.update(protocol="expert", right_base_layout="hinge_side", compliant_osc=True,
+                                   camera_depths=True, door_hand="right", wrist_gaze_init=True)
+                    f["obs/depth_m_wrist"] = np.full((WINDOW + 3, 256, 256), 1.26, np.float32)
+                    f["action"][CURRENT, 6] = -1
+            rows = [r for r in load_real_rows(root) if r["split"] == "train"]
+            cfg = door_v1_train._environment_options(root, rows[0], "wrist_rgbd")
+            options = _env_options(Namespace(), root / "unused", root / "best.pt", cfg, "wrist_rgbd")
+            self.assertEqual(options, dict(door_v1.JAKA_V2_ENV_OPTIONS, camera_depths=True))
+            for preload in (True, False):
+                data = Windows(root, rows, preload=preload, align=True, modality="eef_only",
+                               camera_mode="wrist_rgbd", xyz_jitter=.04, multi_lookahead_paired=True)
+                item = data[0]
+                self.assertAlmostEqual(item["depth_seq"].mean(), .5, places=5)
+                offset = item["state0"][:3]
+                self.assertTrue(0 < np.max(np.abs(offset)) <= .04)
+                np.testing.assert_allclose(data[1]["state_seq"][0, :3], offset + [1., 0., 0.], atol=1e-6)
+                query, weights, ref = data.aligned_batch(torch.arange(2), np.random.default_rng(2))
+                self.assertEqual(query.tolist(), [1])
+                self.assertEqual(weights.shape, (1, 4))
+                goals = ref["state_seq"][0, 1::2, 0] - ref["state0"][0, 0]
+                torch.testing.assert_close(goals, torch.tensor([3., 4., 6., 8.]))
+                self.assertEqual(ref["depth_seq"].shape[:2], (1, 8))
+
+    def test_yaw_balancing_weights_windows_and_preserves_exploration_ratio(self):
+        rows = [dict(protocol=protocol, yaw_deg=yaw) for protocol in ("expert", "explore") for yaw in (0, 10)]
+        windows = Mock(rows=rows, ends=[90, 100, 190, 200])
+        windows.__len__ = Mock(return_value=200)
+        sampler = door_v1_train._WindowSampler(windows, 42, .3, 10000, balance_yaw=True)
+        indices = np.array(list(sampler))
+        self.assertEqual((indices >= 100).sum(), 3000)
+        self.assertAlmostEqual((indices % 100 >= 90).mean(), .5, delta=.02)
+
+    def test_paired_validation_metric_is_deterministic(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i in range(2):
+                self.write_episode(root, i, i * 20, split="val")
+            data = Windows(root, load_real_rows(root), modality="eef_only", multi_lookahead_paired=True)
+            model = DoorJEPA(state_dim=11)
+            stats = {key: torch.tensor(value) for key, value in train_stats(data).items()}
+            reg = SIGReg(num_proj=16)
+            with patch.object(model, "propose_pre_tanh", wraps=model.propose_pre_tanh) as actor:
+                metrics = door_v1_train.evaluate(model, reg, data, 2, stats, max_eval_windows=2)
+                self.assertEqual(actor.call_args.args[1].shape, (2, 3, TASK_DIM))
+                self.assertEqual(metrics, door_v1_train.evaluate(model, reg, data, 2, stats, max_eval_windows=2))
+            expected = (metrics["prediction_mse"] + .5 * metrics["actor_mse"] + .25 * metrics["idm_mse"]
+                        + .5 * metrics["paired_actor_mse"] + .25 * metrics["align_loss"])
+            self.assertAlmostEqual(metrics["control_metric"], expected)
+
     def test_load_real_rows_infers_validation_and_reuses_tiny_sets(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -300,6 +442,36 @@ class TestRealWindows(unittest.TestCase):
             self.assertTrue(all(row["success"] and row["protocol"] == "real" for row in rows))
             self.write_episode(root, 1, 50, split="val")
             self.assertEqual([row["split"] for row in load_real_rows(root)], ["train", "val", "train", "train", "train"])
+
+    def test_exploration_sampler_preserves_global_indices_and_alignment(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_episode(root, 0, 10, split="train")
+            self.write_episode(root, 1, 80, steps=WINDOW, split="train")
+            rows = [row for row in load_real_rows(root) if row["split"] == "train"]
+            rows[0]["protocol"], rows[1]["protocol"] = "expert", "explore"
+            windows = Windows(root, rows, align=True, preload=True, modality="eef_only")
+            sampler = door_v1_train._WindowSampler(windows, seed=7, explore_ratio=0.625, epoch_windows=8)
+            loader = door_v1_train._loader(windows, 8, "cpu", sampler=sampler)
+            sampler.epoch = 2
+            batches = door_v1_train._aligned_batches(loader, np.random.default_rng(9), None)
+            inputs, (queries, _, references) = next(batches)
+            indices = inputs["index"].tolist()
+            self.assertEqual(indices, list(sampler))
+            self.assertEqual(len(indices), 8)
+            explore = [i for i, index in enumerate(indices) if index >= windows.ends[0]]
+            self.assertEqual(len(explore), 5)
+            self.assertEqual(queries.tolist(), explore)
+            self.assertEqual(references["crop0"][:, 0, 0, 0].tolist(), [10] * 5)
+            self.assertEqual(sorted([indices.count(4), indices.count(5)]), [2, 3])
+            self.assertEqual(len({i for i in indices if i < windows.ends[0]}), 3)
+            for position, index in enumerate(indices):
+                episode, t = windows._location(index)
+                self.assertEqual(inputs["crop_seq"][position, 0, 0, 0, 0].item(), (10, 80)[episode] + t)
+            sampler.epoch = 3
+            self.assertNotEqual(indices, list(sampler))
+            capped = door_v1_train._WindowSampler(windows, seed=7, epoch_windows=8)
+            self.assertEqual(sorted(capped), list(range(len(windows))))
 
     def test_mixed_windows_oversample_real_and_delegate_alignment(self):
         with TemporaryDirectory() as directory:
@@ -461,6 +633,28 @@ class TestWristOnly(unittest.TestCase):
                          action_mean=[0.] * 7, action_std=[1.] * 7, state_mean=[0.] * MODALITIES["eef_only"],
                          state_std=[1.] * MODALITIES["eef_only"]), **kwargs)
 
+    def test_rgbd_depth_and_streaming_match_across_chunk_boundary(self):
+        depth = np.full((17, 256, 256), 1.26, np.float32)
+        depth[:4] = np.array([np.nan, np.inf, -np.inf, -1.], np.float32)[:, None, None]
+        resized = resize_depth(depth[..., None])
+        self.assertEqual(resized.shape, (17, 1, IMAGE_SIZE, IMAGE_SIZE))
+        torch.testing.assert_close(resized[:5, 0, 0, 0], torch.tensor([1., 1., 1., 0., .5]))
+        self.assertTrue(np.isnan(depth[0]).all())
+        config = self.config(camera_mode="wrist_rgbd")
+        model = build_model(config).eval()
+        self.assertTrue(hasattr(model, "depth_tower"))
+        cost = DoorCost(model, config, "cpu")
+        frames = self.wrist_frames(17)
+        proprio = np.zeros((17, 9), np.float32)
+        expected = cost.encode_observations(None, frames, proprio, depth_m_wrist=depth)
+        self.assertEqual(expected.shape, (17, TOTAL_DIM))
+        ctx = cost.make_init_context(dict(pixels_wrist=frames[0], proprio=proprio[0]))
+        for i in (0, 15, 16):
+            sample = dict(pixels_wrist=frames[i], proprio=proprio[i], depth_m_wrist=depth[i])
+            actual = cost.encode_step(sample, ctx)
+            if i != 15:
+                torch.testing.assert_close(actual, expected[i:i+1], atol=1e-5, rtol=1e-5)
+
     def test_sim2real_augmentation_keeps_wrist_streams_identical_and_crop0_clean(self):
         with torch.random.fork_rng(), patch("door_lewm._camera_cutout", side_effect=torch.zeros_like):
             torch.manual_seed(42)
@@ -570,6 +764,28 @@ class TestWristOnly(unittest.TestCase):
                     self.assertEqual(preview.size, (256, 292))
                     self.assertEqual(preview.n_frames, 4)
 
+    def test_collect_flushes_50_then_pending_rows_on_interrupt(self):
+        def collect_partial(path, index, seed, args):
+            if index == 53:
+                raise KeyboardInterrupt
+            path.write_text(str(index))
+
+        def record(path, root, *, partial):
+            return dict(index=int(path.read_text()), path=str(path.with_suffix("").relative_to(root)))
+
+        with (TemporaryDirectory() as directory, redirect_stdout(StringIO()) as output,
+              patch.object(door_v1, "require_space"), patch.object(door_v1, "available_ram", return_value=door_v1.GIB),
+              patch.object(door_v1, "collect_one", side_effect=collect_partial),
+              patch.object(door_v1, "episode_record", side_effect=record),
+              patch.object(door_v1, "write_manifest", wraps=door_v1.write_manifest) as write):
+            root = Path(directory)
+            with self.assertRaises(KeyboardInterrupt):
+                door_v1.collect(Namespace(out=root, episodes=20000, workers=1, seed=1000))
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(len((root / "manifest.csv").read_text().splitlines()), 54)
+            self.assertEqual(len(output.getvalue().splitlines()), 2)
+            self.assertFalse(list(root.rglob("*.partial")))
+
     def test_parallel_collection_keeps_completed_sibling_when_a_worker_fails(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -596,6 +812,94 @@ class TestWristOnly(unittest.TestCase):
             self.assertEqual(list((root / "episodes").iterdir()), [completed])
             require_space.assert_called_once_with(args, 2 * (door_v1.HORIZON + 2) * door_v1.WRIST_FRAME_BOUND
                                                   + door_v1.TRAIN_HEADROOM)
+
+    def test_bank_averages_unique_training_scenes_preserving_reset_and_close(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "episodes").mkdir()
+            rows = []
+            for i, (scene, split, yaw, close) in enumerate((
+                ("door01", "test", 0, 2), ("door01", "train", 0, 2), ("door01", "train", 0, 4),
+                ("door02", "train", 0, 4), ("door06", "train", 10, 3), ("door07", "train", 0, 3),
+                ("door03", "train", -10, 3), ("door04", "train", 10, 2), ("door05", "train", 0, 2),
+            )):
+                path = root / "episodes" / f"ep_{i:06d}.h5"
+                with h5py.File(path, "w") as f:
+                    f.attrs.update(scene=scene, split=split, success=i != 8,
+                                   protocol="early_pull" if i == 7 else "expert",
+                                   placement_xy_mm_yaw_deg_height_mm=[0, 0, yaw, 0])
+                    f["obs/pixels_wrist"] = np.zeros((8, 2, 2, 3), np.uint8)
+                    f["obs/proprio"] = np.arange(8, dtype=np.float32)[:, None] + i
+                    actions = np.zeros((7, 7))
+                    actions[close:, 6] = 1
+                    f["action"] = actions
+                # Even a stale manifest must not admit a held-out or failed episode.
+                rows.append(dict(path=str(path.relative_to(root)), split="train", success=True,
+                                 protocol="expert", yaw_deg=yaw, dx_mm=0, dy_mm=0, height_mm=0))
+            for manifest in (False, True):
+                if manifest:
+                    door_v1.write_manifest(root, rows)
+                cost = Mock(v3=True, camera_mode="wrist_only", task_dim=1)
+                cost.encode_observations.side_effect = lambda fixed, wrist, p, *_: torch.tensor(p[:]).repeat(1, 2)
+                with redirect_stdout(StringIO()):
+                    bank = build_reference_bank(root, cost)
+                (neutral, t0), (yawed, t1) = bank
+                self.assertEqual(cost.encode_observations.call_count, 3)
+                self.assertEqual((t0, t1), (2, 3))
+                torch.testing.assert_close(neutral, torch.tensor([2., 3.5, 5., 6., 7., 8.])[:, None])
+                torch.testing.assert_close(yawed[:, 0], torch.arange(8).float() + 4)
+                torch.testing.assert_close(_reference_distances(torch.tensor([2.]), bank), torch.tensor([0., 4.]))
+                torch.testing.assert_close(_reference_distances(torch.tensor([4.]), bank), torch.tensor([4., 0.]))
+
+    def test_bank_preserves_reset_when_one_expert_closes_immediately(self):
+        groups = {0: {"door01": Path("first"), "door02": Path("second")}, 10: {}}
+        episodes = [(torch.arange(5.)[:, None], 0), (torch.arange(10., 15.)[:, None], 2)]
+        with (patch("CEM_Control._reference_groups", return_value=groups),
+              patch("CEM_Control._encode_reference", side_effect=episodes), redirect_stdout(StringIO())):
+            (targets, close), = build_reference_bank(".", Mock())
+        self.assertEqual(close, 1)
+        torch.testing.assert_close(targets[:, 0], torch.tensor([5., 6., 7., 8.]))
+
+    def test_recovery_bypasses_planning_for_twelve_guarded_commands(self):
+        args = Namespace(device="cpu", reference=None, checkpoint=Path("best.pt"), scene="door01",
+                         seed=3000, episodes=1, steps=13, planner="icem", samples=4, elites=2,
+                         iterations=1, horizon=1, prior_weight=1., proposal_std=.04, idm_weight=.5, report=None)
+        adapter = Mock()
+        sample = dict(proprio=np.zeros(9), pixels_wrist=self.wrist_frames(1)[0])
+        adapter.reset.return_value = sample
+        adapter.step.side_effect = lambda a: (sample, False, dict(executed_action=a, success=False,
+                                                                  task_state=dict(door_angle=0.)))
+        adapter.guard.summary.return_value = dict(mean_plan_ms=0, p95_plan_ms=0, overruns=0,
+                                                  clamped_steps=0, force_trips=0, workspace_trips=0)
+        solver = Mock(**{"solve.return_value": {"actions": torch.zeros(1, 1, 7)}})
+        model = Mock()
+        model.to.return_value.eval.return_value = model
+        model.encode_multimodal.return_value = torch.tensor([[[1., -100., -100.]]])
+        env = Mock(**{"get_task_state.return_value": dict(door_angle=0.)})
+        bank = [(torch.zeros(3, 1), 1), (torch.ones(3, 1), 2)]
+        with (patch("CEM_Control.control_paths", return_value=(Path("ref.h5"), args.checkpoint)),
+              patch.object(Path, "is_file", return_value=True),
+              patch("torch.load", return_value=dict(config=self.config(), model={}, epoch=1)),
+              patch("CEM_Control.build_model", return_value=model),
+              patch("CEM_Control.build_reference_bank", return_value=bank),
+              patch("door_task.make_env", return_value=env),
+              patch("CEM_Control.SimDoorAdapter") as factory,
+              patch("CEM_Control.make_door_planner", return_value=solver) as planner,
+              patch("CEM_Control.advance_target_cursor", side_effect=[
+                  (0, torch.tensor([1]), True), (1, torch.tensor([2]), False)]) as advance,
+              redirect_stdout(StringIO())):
+            factory.return_value.__enter__.return_value = adapter
+            run(args)
+        self.assertEqual(planner.call_args.args[0].anchor_weight, 0.)
+        self.assertEqual(advance.call_count, 2)
+        self.assertTrue(advance.call_args.kwargs["forward_snap"])
+        self.assertEqual(advance.call_args.kwargs["t_close"], 2)
+        self.assertEqual(adapter.step.call_count, 13)
+        for call in adapter.step.call_args_list[:12]:
+            np.testing.assert_array_equal(call.args[0], [0, .25, 0, 0, 0, 0, -1])
+        solver.solve.assert_called_once()
+        self.assertIsNone(solver.previous_elites)
+        self.assertEqual(solver.solve.call_args.args[0]["past"][0, -1, 6], -1)
 
     def test_controller_falls_back_to_a_successful_training_reference(self):
         with TemporaryDirectory() as directory:
@@ -1043,6 +1347,27 @@ class TestAdvanceTargetCursor(unittest.TestCase):
         proprio[21] = grip_width
         return dict(proprio=proprio, fingerpad_normal_force=np.array(pad_force, dtype=np.float32))
 
+    def test_forward_snap_stays_in_alignment_and_rebuilds_times(self):
+        for cursor, goal, expected in ((43, 75, 44), (44, 95, 75), (60, 68, 68),
+                                       (80, 105, 99), (97, 99, 98), (100, 120, 101)):
+            advanced, times, reset = advance_target_cursor(
+                self.targets[goal], self.targets, cursor, 3, t_close=100, forward_snap=True)
+            self.assertFalse(reset)
+            self.assertEqual(advanced, expected)
+            torch.testing.assert_close(times, torch.arange(expected + 1, expected + 4))
+        small = self.targets * .01
+        self.assertEqual(advance_target_cursor(small[65], small, 60, 1, t_close=100, forward_snap=True)[0], 61)
+
+    def test_sustained_expert_close(self):
+        actions = np.zeros((15, 7))
+        actions[[0, 1, 3, 4, 5, 9, 10, 11], 6] = 1
+        episode = dict(action=actions)
+        self.assertEqual(_estimate_t_close(episode, 16), 3)
+        episode["expert_mask"] = np.arange(15)[:, None] != 4
+        self.assertEqual(_estimate_t_close(episode, 16), 9)
+        self.assertEqual(_estimate_t_close(episode, 8), int(.58 * 7))
+        self.assertEqual(_estimate_t_close({}, 16), int(.58 * 15))
+
     def test_advances_one_frame_and_clamps_the_target_window(self):
         cursor, times, reset = advance_target_cursor(self.targets[50], self.targets, 10, 3)
         self.assertEqual(cursor, 11)
@@ -1238,6 +1563,21 @@ class TestDoorCost(unittest.TestCase):
             legacy_cost = DoorCost(model, dict(config, version=2), "cpu")
             self.assertEqual(legacy_cost.get_action(info).dtype, torch.float32)
             self.assertEqual(legacy_cost.get_cost(expanded, candidates).dtype, torch.float32)
+
+    def test_force_cost_only_penalizes_positive_world_push_above_deadband(self):
+        config = dict(version=3, image_size=IMAGE_SIZE, task_dim=1, pixel_mean=PIXEL_MEAN, pixel_std=PIXEL_STD,
+                      action_mean=[0.] * 7, action_std=[1.] * 7, state_mean=[0.], state_std=[1.])
+        cost = DoorCost(Mock(), config, "cpu", prior_weight=0., idm_weight=0., anchor_weight=0., force_weight=.2)
+        actions = torch.zeros(2, 3, 2, 7)
+        actions[:, 0, :, 0] = .5
+        actions[:, 1, :, 0] = -.5
+        actions[:, 2, :, 1] = .5
+        force = torch.tensor([[20., 0., 0.], [18., 0., 0.]])
+        info = dict(history=torch.zeros(2, 3, HISTORY, 1), targets=torch.zeros(2, 3, 2, 1),
+                    anchor=torch.ones(2, 3, 1), force_push_world=force[:, None].expand(-1, 3, -1))
+        with patch.object(cost, "predict_steps", return_value=[torch.zeros(6, 1)] * 2):
+            scores = cost.get_cost(info, actions.atanh())
+        torch.testing.assert_close(scores, torch.tensor([[.05, 0., 0.], [0., 0., 0.]]))
 
     def test_v3_anchor_shifts_task_goals_and_normalizes_weighted_error(self):
         config = dict(version=3, image_size=IMAGE_SIZE, task_dim=1,

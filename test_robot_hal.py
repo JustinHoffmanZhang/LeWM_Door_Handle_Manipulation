@@ -35,6 +35,9 @@ class SafetyGuardTests(unittest.TestCase):
             {"max_torque_nm": -1},
             {"deadline_ms": np.inf},
             {"tare_wrench": "yes"},
+            {"enable_admittance": 1},
+            {"admittance_gain_per_n": -1},
+            {"tool_mass_kg": np.nan},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 SafetyConfig(**kwargs)
@@ -145,6 +148,49 @@ class SafetyGuardTests(unittest.TestCase):
         self.assertEqual(guard.force_trips, 4)
         self.assertEqual(guard.process_observation({"wrist_wrench": [45, 0, 0, 12, 0, 0]})[1:],
                          (False, None))
+
+    def test_gravity_and_tare_follow_rotated_wrist(self):
+        bias = np.array([2., -1., 3., .1, .2, .3])
+        for compact in (True, False):
+            for tare in (True, False):
+                guard = SafetyGuard(SafetyConfig(tool_mass_kg=.52, tare_wrench=tare))
+                for i, angles in enumerate(([0, 0, 0], [90, 0, 0], [-35, 60, 45])):
+                    rot = Rotation.from_euler("xyz", angles, degrees=True)
+                    p = proprio_at()
+                    p[17:21] = rot.as_quat()
+                    push = np.array([0, 0, 43 if i else 0])
+                    raw = np.r_[rot.inv().apply(push + [0, 0, .52 * 9.81]), np.zeros(3)]
+                    sample = dict(proprio=p[-9:] if compact else p, wrist_wrench=raw + bias * tare)
+                    if not i:
+                        guard.reset(sample)
+                    obs, tripped, _ = guard.process_observation(sample)
+                    self.assertFalse(tripped)
+                    np.testing.assert_allclose(guard.force_push_world, push, atol=1e-5)
+                    np.testing.assert_allclose(obs["wrist_wrench"][:3], rot.inv().apply(push), atol=1e-5)
+
+    def test_admittance_preserves_tangent_and_rotates_torque(self):
+        guard = SafetyGuard(SafetyConfig(enable_admittance=True))
+        p = proprio_at()
+        p[17:21] = Rotation.from_euler("z", 90, degrees=True).as_quat()
+        sample = dict(proprio=p, wrist_wrench=[26, 0, 0, 0, 8, 0])
+        safe = guard.filter_action([.4, .5, 0, -.4, 0, .2, 1], sample)
+        np.testing.assert_allclose(safe, [.4, .3, 0, -.3, 0, .2, 1], atol=1e-6)
+        self.assertEqual(guard.summary()["admittance_steps"], 1)
+        guard.reset()
+        self.assertEqual(guard.summary()["admittance_steps"], 0)
+
+    def test_hard_projection_overrides_slew_and_uses_latest_sample(self):
+        guard = SafetyGuard(SafetyConfig(enable_admittance=True, max_action_delta=.1))
+        p = proprio_at()
+        p[20] = 1
+        action = [.8, .3, 0, 0, 0, 0, -1]
+        guard.filter_action(action)
+        guard.process_observation(dict(proprio=p, wrist_wrench=[40, 0, 0, 0, 0, 0]))
+        np.testing.assert_allclose(guard.filter_action(action), [0, .3, 0, 0, 0, 0, -1])
+        self.assertLess(guard.filter_action([-.2, .3, 0, 0, 0, 0, -1])[0], 0)
+        guard.reset()
+        invalid = dict(proprio=proprio_at(), wrist_wrench=[40, 0, 0, 0, 0, 0])
+        np.testing.assert_allclose(guard.filter_action(action, invalid), action)
 
     def test_workspace_trips_and_reset_copy(self):
         guard = SafetyGuard()
