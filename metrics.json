@@ -1,0 +1,166 @@
+{
+  "run_id": "508160e086fb53f0-v3-s1000-efb18fcd",
+  "config": {
+    "version": 3,
+    "dataset": "508160e086fb53f0",
+    "exploration": [
+      "ceb37f234c01d385",
+      "98a2d8c12b7b516f"
+    ],
+    "history": 3,
+    "rollout": 5,
+    "image_size": 112,
+    "task_dim": 192,
+    "kin_dim": 64,
+    "total_dim": 256,
+    "action_dim": 7,
+    "camera": "obs/pixels_wrist+obs/depth_m_wrist+proprio",
+    "pixel_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "pixel_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "seed": 1000,
+    "episodes": {
+      "train": 738,
+      "val": 238,
+      "test": 200
+    },
+    "windows": {
+      "train": 192649,
+      "val": 61922,
+      "test": 51823
+    },
+    "modality": "eef_only",
+    "state_dim": 11,
+    "sim2real": true,
+    "robot": "JakaZu5",
+    "door_hand": "right",
+    "wrist_gaze_init": true,
+    "right_base_layout": "hinge_side",
+    "compliant_osc": true,
+    "camera_depths": true,
+    "align_weight": 0.5,
+    "paired_actor_weight": 0.35,
+    "same_actor_weight": 0.5,
+    "robots": [
+      "JakaZu5",
+      "Panda"
+    ],
+    "data_roots": [
+      "/home/zyj/projects/LeWM_Door_Handle/LeWM_Door_Handle_Manipulation/outputs/door_jaka_zu5_v2",
+      "/home/zyj/projects/LeWM_Door_Handle/LeWM_Door_Handle_Manipulation/outputs/door_panda_v2"
+    ],
+    "balance_robot": true,
+    "cross_embodiment_prob": 0.1,
+    "max_force_filter": 42.0,
+    "balance_yaw": true,
+    "xyz_jitter": 0.004,
+    "multi_lookahead_paired": true,
+    "camera_mode": "wrist_rgbd",
+    "mirror_augment": false,
+    "success_only": false,
+    "explore_ratio": 0.2,
+    "epoch_windows": 160000,
+    "lr": 0.0003,
+    "pretrained": null,
+    "real_data": null,
+    "real_ratio": null,
+    "validation_domain": "sim",
+    "action_mean": [
+      0.06874551624059677,
+      0.13853491842746735,
+      -0.1887383759021759,
+      0.02780608832836151,
+      0.018377115949988365,
+      -0.04694113880395889,
+      0.11633794754743576
+    ],
+    "action_std": [
+      0.26189088821411133,
+      0.4124565124511719,
+      0.23229284584522247,
+      0.09275679290294647,
+      0.11538489162921906,
+      0.12613219022750854,
+      0.9900748133659363
+    ],
+    "state_mean": [
+      -0.2473771870136261,
+      -0.20624326169490814,
+      1.0665714740753174,
+      0.07476862519979477,
+      -0.5681732892990112,
+      0.752680778503418,
+      -0.875969648361206,
+      0.10697999596595764,
+      0.22858047485351562,
+      0.05009683594107628,
+      -0.001081802067346871
+    ],
+    "state_std": [
+      0.06506077945232391,
+      0.07865609228610992,
+      0.053232401609420776,
+      0.24963198602199554,
+      0.15630502998828888,
+      0.1353260725736618,
+      0.14880600571632385,
+      0.27150484919548035,
+      0.27041706442832947,
+      0.026035437360405922,
+      0.019344238564372063
+    ],
+    "scenes": {
+      "train": [
+        "door01",
+        "door02",
+        "door03",
+        "door04",
+        "door05",
+        "door06"
+      ],
+      "val": [
+        "door07",
+        "door08"
+      ],
+      "test": [
+        "door09",
+        "door10"
+      ]
+    }
+  },
+  "epoch": 1,
+  "best_epoch": 1,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.8996777560710907,
+      "windows": 160000,
+      "validation": {
+        "loss": 0.6025963692824046,
+        "prediction_mse": 0.00910591081182162,
+        "full_rollout_mse": 0.008834215494493643,
+        "actor_mse": 0.005226194835967915,
+        "idm_mse": 0.005777757974217335,
+        "sigreg_loss": 0.4847676124890645,
+        "paired_actor_mse": 0.005658680764848695,
+        "align_loss": 0.18773978262145755,
+        "windows": 30000,
+        "control_metric": 0.04948345032654218
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 19.535259246826172,
+        "pytorch_peak_reserved_gib": 5.712890625
+      }
+    }
+  ],
+  "test": null
+}
