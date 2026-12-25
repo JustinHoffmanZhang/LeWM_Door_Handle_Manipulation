@@ -1,6 +1,6 @@
 # 基于 LeWorldModel 的机械臂杠杆式门把手操作期末总结报告
 
-**代码基线** `main @ 0b7d7ce` · **核验日期** 2026-12-23
+**历史代码基线** `main @ 0b7d7ce` · **第四阶段** `main @ 9061837` 上的本地工作区 · **核验日期** 2026-12-25
 
 [1 成果摘要](#1-项目概述与核心成果摘要) · [2 仿真与数据](#2-仿真环境建模与多场景数据集演进) · [3 算法与诊断](#3-算法架构与两阶段核心问题攻关) · [4 实验结果](#4-实验结果与量化分析) · [5 真机适配](#5-真机移植架构设计与实验室硬件适配) · [6 文件索引](#6-仓库目录与核心文件索引) · [7 后续工作](#7-当前不足与后续工作路线图) · [期末汇报提纲](#附录期末汇报-ppt-建议提纲10-页)
 
@@ -16,9 +16,13 @@
 | v3 双视角 | 标准条件下四门 **10/12（83.3%）**，其中两扇测试门合计 **5/6**。 | `door09` 为 3/3，`door10` 为 2/3。更换参考等附加试验单列，见表 4c。 |
 | v3 右门单腕相机 · iCEM | ep15、`device="cuda"`，四门 **5/12（41.7%）**，其中 `door09` 为 **3/3**。 | 逐回合规划耗时的第 95 百分位数（p95）为 **28.32–29.45 ms**，力或力矩告警 **187** 次，工作空间告警 **0** 次，规划超时 **4** 次。 |
 | v3 右门单腕相机 · actor | ep15、`device="cuda"`，四门 **3/12（25.0%）**，其中 `door09` 为 **2/3**。 | 逐回合规划 p95 为 **7.75–7.98 ms**，力或力矩告警 **139** 次，工作空间告警和规划超时均为 **0** 次。另测 CPU 的 `door09` 为 **2/3**，p95 为 **17.82–18.12 ms**。详见 §4.3。 |
-| 工程验证 | 六个测试模块 **153/153** 通过，JAKA 合成自检通过。 | 已适配 JAKA Zu 5 与 PGI-140-80 的软件接口，实机验收计划见 §5、§7。 |
+| 第四阶段 · 原生 RGB-D · 6-DOF JakaZu5 | ep10 CUDA actor **11/12（91.7%）**，力保护触发 0 次，峰值 32.4 N，规划 p95 为 8.35–8.89 ms。 | CPU 另测 `door09` 为 **2/3**，p95 为 19.34–19.67 ms，力保护触发 0 次。 |
+| 第四阶段 · 原生 RGB-D · 7-DOF Panda | CUDA actor 在 ep10 为 **11/12（91.7%）**，ep11 为 **12/12（100.0%）**。 | 两轮力保护均触发 0 次，峰值 24.9–25.0 N。分门结果见 §4.5。 |
+| 工程验证 | 七个测试模块 **209/209** 通过，JAKA 合成自检通过。 | 已适配 JAKA Zu 5 与 PGI-140-80 的软件接口，实机验收计划见 §5、§7。 |
 
-所有开门结果均来自 **Panda 仿真**。“JAKA”指面向目标硬件的右置把手、单腕相机和 `eef_only` 配置。四门评估包括训练门 `door01`、验证门 `door07` 和测试门 `door09`、`door10`，每门仅三个种子。两套 v3 方案的门方向、训练数据、输入模态及权重均有差异，成功率之差不能单独归因于相机数量。
+**第四阶段**在两种仿真本体上使用同一套 ep10 权重（`e2074aa01f90`）。严格启用 `--safety-abort`，阈值保持 45 N / 12 N·m，CUDA actor 合计成功 **22/24**，力保护触发 **0** 次。实机尚未验收。
+
+**历史基线**（§2–§4.3）均使用 7-DOF Panda。第三阶段的“JAKA”指面向目标硬件的右置把手、单腕 RGB 和 `eef_only` 接口配置。四门评估包括训练门 `door01`、验证门 `door07` 和测试门 `door09`、`door10`，每门仅三个种子。历史两套 v3 方案的门方向、训练数据、输入模态及权重均有差异，成功率之差不能单独归因于相机数量。
 
 ### Git 里程碑与模型索引
 
@@ -28,19 +32,21 @@
 | [`90fd916`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/90fd91681caa717024566e27497870402f3ab7d3) | 建立十种物理门场景，按场景隔离训练、验证与测试。 |
 | [`c05e9c7`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/c05e9c706d64ecdded1db403fdbcf0203043cd50)、[`7c4e52b`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/7c4e52b81d4381d10b5ac83b25ed5eda083d6ca1)、[`790d839`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/790d8396efe5e67f59793eee02d69759909f08ae) | 接入闭环 CEM，加入相机与门角监视，解决 SDL 窗口与 MuJoCo EGL 上下文冲突。 |
 | [`f3c939f`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/f3c939f985a1288232d25ca2643f21bd4ce09966) | 多模态 DoorJEPA v3、闭环控制及 Sim-to-Real 软件层。 |
-| [`main` / `origin/main @ 0b7d7ce`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/0b7d7ce483241fef3b5545549b238462df586602) | JAKA Zu 5、PGI-140-80、右门单腕相机流水线及对齐修复。 |
+| [`main @ 0b7d7ce`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/commit/0b7d7ce483241fef3b5545549b238462df586602) | JAKA Zu 5 与 PGI-140-80 软件接口、Panda 右门单腕相机流水线及对齐修复。 |
 | [`origin/models/door-v1/5999d98061bdeb36-s1000-890930e8 @ f80288ecc171`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/tree/f80288ecc171f379066be74d0203a31c82697189) | 固定视角 v2，`latest.pt` ep10，`best.pt` ep2。 |
 | [`origin/models/door-v1/5999d98061bdeb36-v3-s1000-43b14faf @ 5785176ccc25`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/tree/5785176ccc25942212a864255f4ae8d6e2cdabea) | 双视角 v3，`latest.pt` ep15，`best.pt` ep5。 |
 | [`origin/models/door-v1/e81c4b434742817d-v3-s1000-4ebf4aac @ a7917bee31b7`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/tree/a7917bee31b749e2391b311582af4ee0fd216e85) | JAKA 单腕相机 v3，`latest.pt` ep15，`best.pt` ep8。 |
+| [`origin/models/door-v1/508160e086fb53f0-v3-s1000-efb18fcd @ e2074aa01f90`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/tree/e2074aa01f90e68a5e603adbf11dd6c16c84af77) | 原生腕部 RGB-D 联合训练 ep10，CUDA actor 跨本体 **22/24**，力保护触发 0 次。 |
+| [`origin/models/door-v1/508160e086fb53f0-v3-s1000-efb18fcd @ 2d7aa79c00c0`](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/tree/2d7aa79c00c0558c1934b4cbe806d4caa1fb5083) | 同分支 ep11，CUDA actor 在 JakaZu5 上 **9/12**、Panda 上 **12/12**，力保护触发 0 次。 |
 
-以上为本地 `origin/*` 跟踪引用的快照。三条模型分支中的 `best.pt`、`latest.pt` 和 `metrics.json` 均与本地文件逐字节一致。ep 表示训练轮次，`best.pt` 按验证指标选择，`latest.pt` 保存末轮权重。`outputs/` 由 Git 忽略，文中的闭环 JSON 和 HDF5 路径均以仓库根目录为起点，临时参考文件另有说明。[训练与发布](../door_v1_train.py) · [忽略规则](../.gitignore)
+以上为本地 Git 快照。前三条历史模型分支中的 `best.pt`、`latest.pt` 和 `metrics.json` 均与本地文件逐字节一致。ep 表示训练轮次，`best.pt` 按验证指标选择，`latest.pt` 保存末轮权重。`outputs/` 由 Git 忽略，文中的闭环 JSON 和 HDF5 路径均以仓库根目录为起点，临时参考文件另有说明。[训练与发布](../door_v1_train.py) · [忽略规则](../.gitignore)
 
 ## 2. 仿真环境建模与多场景数据集演进
 
 ### 2.1 门锁、机器人及动作定义
 
 - 仿真采用 **MuJoCo 3.3.0 + robosuite 1.5.2**。桌面门模型由 `LeverDoorObject` 加载项目 MJCF。弹簧使把手和斜舌回位，单向传动约束（tendon）随把手旋转收回斜舌，门扣与斜舌接触时阻挡外拉。`HANDLE_PRESSED_RAD = 0.53` 是下压事件阈值。解锁后，`ScriptedDoorPolicy` 让末端沿铰链圆弧外拉。把手胶囊半径为 `0.013 m`，名义直径 **26 mm**。[依赖版本](../requirements.txt) · [门环境](../door_task/environment.py) · [门 MJCF](../door_task/assets/lever_door.xml) · [脚本策略](../door_task/scripted_policy.py)
-- `door_hand="left"` 为默认的左置把手门，`door_hand="right"` 镜像门锁、把手与铰链几何，得到右置把手、左置铰链的外拉门。右门方案中，机械臂基座相对桌面模型基准位置的偏移为 `base_offset = [-0.02, 0.25, 0.0]` m。开启 `wrist_gaze_init=True` 时，Panda 七关节起姿为 `WRIST_GAZE_QPOS["right"] = (-0.3519, -0.4585, -0.2079, -2.8065, -1.5836, 2.2372, 1.4051)`。Zu 5 的六轴起姿需在现场示教。[环境实现](../door_task/environment.py)
+- `door_hand="left"` 为默认的左置把手门，`door_hand="right"` 镜像门锁、把手与铰链几何，得到右置把手、左置铰链的外拉门。第三阶段 Panda 右门方案中，机械臂基座相对桌面模型基准位置的偏移为 `base_offset = [-0.02, 0.25, 0.0]` m。开启 `wrist_gaze_init=True` 时，Panda 七关节起姿为 `WRIST_GAZE_QPOS["right"] = (-0.3519, -0.4585, -0.2079, -2.8065, -1.5836, 2.2372, 1.4051)`。Zu 5 的六轴起姿需在现场示教。[环境实现](../door_task/environment.py)
 - 策略以 **20 Hz** 输出七维归一化动作，依次为世界系三维平移、三维轴角及夹爪开合。仿真以连续 **5 个控制步（0.25 s）** 采样到门角 **≥60°** 为成功。报告按 JSON 的 `success` 计数，并区分最终角与最大角。[环境实现](../door_task/environment.py) · [采集实现](../door_v1.py)
 
 ### 2.2 十种物理门与场景留出
@@ -143,7 +149,7 @@ flowchart TD
 
 图中虚线表示直接执行 actor 提案的路径。
 
-`SpatialTower` 将坐标网格与图像一起送入卷积，在空间热图上求软关键点，再融合全局均值与最大值池化。`DoorJEPA` 以 `HISTORY=3`、`ROLLOUT=5` 组成八帧训练窗口，预测器为六层、八头的 `ARPredictor`，通过 `pred_proj` 预测潜变量增量。双视角指**固定相机与腕部相机**。双视角主回合虽存有深度，v3 视觉编码仅使用 RGB。单腕相机模式复用腕部 RGB 构造 `crop_seq`、`crop0`、`wrist_seq`，保留三个逻辑分支。[编码器与预测器](../door_lewm.py) · [训练读图与模型构造](../door_v1_train.py)
+`SpatialTower` 将坐标网格与图像一起送入卷积，在空间热图上求软关键点，再融合全局均值与最大值池化。`DoorJEPA` 以 `HISTORY=3`、`ROLLOUT=5` 组成八帧训练窗口，预测器为六层、八头的 `ARPredictor`，通过 `pred_proj` 预测潜变量增量。双视角指**固定相机与腕部相机**。双视角主回合虽存有深度，历史 v3 基线的视觉编码仅使用 RGB。第三阶段单腕相机模式复用腕部 RGB 构造 `crop_seq`、`crop0`、`wrist_seq`，保留三个逻辑分支。[编码器与预测器](../door_lewm.py) · [训练读图与模型构造](../door_v1_train.py)
 
 **表 3b　机器人状态的输入模态**
 
@@ -154,7 +160,7 @@ flowchart TD
 | `rgb_proprio` | 25 | 关节与末端本体状态。 |
 | `eef_only` | 11 | 末端位置 3D、旋转 6D、开度及速度 2D。JAKA 适配器返回 9 维本体状态，其中 XYZW 四元数转为 6 维旋转表示后，状态共 11 维。 |
 
-**训练目标。** 当前版本的总损失为 `loss_pred + loss_sig + 0.5 * loss_align + 0.25 * loss_idm + 0.5 * loss_actor + 0.25 * loss_actor_paired`。其中 `loss_pred` 包括完整潜变量的预测误差和两倍的增量误差。SIGReg 对任务、运动及标准化任务增量的权重分别为 0.09、0.045、0.03。`idm_head` 根据相邻潜变量估计动作，`actor_head` 根据当前潜变量和任务目标生成动作。跨轨迹提案监督是后续加入的改进，早期双视角版本的损失中没有这一项。[状态构造](../door_lewm.py) · [当前损失](../door_v1_train.py) · [双视角版本](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/blob/f3c939f985a1288232d25ca2643f21bd4ce09966/door_v1_train.py)
+**训练目标。** 第三阶段单腕 RGB 基线的总损失为 `loss_pred + loss_sig + 0.5 * loss_align + 0.25 * loss_idm + 0.5 * loss_actor + 0.25 * loss_actor_paired`。其中 `loss_pred` 包括完整潜变量的预测误差和两倍的增量误差。SIGReg 对任务、运动及标准化任务增量的权重分别为 0.09、0.045、0.03。`idm_head` 根据相邻潜变量估计动作，`actor_head` 根据当前潜变量和任务目标生成动作。跨轨迹提案监督是后续加入的改进，早期双视角版本的损失中没有这一项。[状态构造](../door_lewm.py) · [当前损失](../door_v1_train.py) · [双视角版本](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/blob/f3c939f985a1288232d25ca2643f21bd4ce09966/door_v1_train.py)
 
 **闭环控制。** `advance_target_cursor` 在对准和抓握阶段可暂停推进参考帧，以指垫力或夹爪开度及速度判断抓握，连续空抓时回退重试。控制入口预编码参考轨迹，在支持的 CUDA 设备上使用 bf16 自动混合精度。每步重新生成 actor 提案，`DoorICEM` 围绕提案搜索五步序列，使用功率谱与 1/f² 成正比的时间相关噪声，三轮候选数依次为 **32、16、12**，每轮保留 **6** 条精英并在轮间复用。
 
@@ -306,32 +312,66 @@ v2 配对基线取自 `outputs/icem/door01_paired_3000_7200.json`，使用 ep2 `
 - **ep15 CPU actor。** `door09` 的三个种子依次得到终角 62.81°、67.61°、8.66°，规划 p95 分别为 18.12、17.95、17.82 ms。前两次成功，第三次失败并出现 35 次力或力矩告警。三次均无工作空间告警和规划超时。
 - **ep15 图像滞后。** `door09` 滞后一步时，最大门角不足 0.49°，规划 p95 为 32.49–33.67 ms。无滞后组在 CUDA 上为 3/3，滞后组设置为 `auto`，需锁定设备后复测。[滞后注入](../robot_hal.py)
 
-**内联诊断消融（未独立归档）。** 历史 ep15 iCEM 的 anchor 系数扫描记录为 `0.0 → 1/12`、`0.5 → 5/12`、`0.75 → 3/12`、`1.0 → 2/12`。当前代码将系数固定为 0.5，命令行未暴露此参数。扫描缺少各档配置与逐回合日志，仅供诊断，不计入表 4d、4e，也不能据此认定 0.5 最优。
+**内联诊断消融（未独立归档）。** 历史 ep15 iCEM 的 anchor 系数扫描记录为 `0.0 → 1/12`、`0.5 → 5/12`、`0.75 → 3/12`、`1.0 → 2/12`。当时的代码将系数固定为 0.5，命令行未暴露此参数。扫描缺少各档配置与逐回合日志，仅供诊断，不计入表 4d、4e，也不能据此认定 0.5 最优。
 
-**失败分析与验证重点。** 每轮 76,161 个窗口，批大小为 64，每轮向上取整为 1,191 批，15 轮共更新 **17,865** 次。训练损失继续下降，但验证控制指标在 ep8 后未刷新最优值。表 2c 中 −20° 和 −10° 的训练成功样本分别只有 0 和 21 条。当前闭环入口使用环境默认随机摆放，偏航为基准角 ±0.15 rad，范围小于采集网格，不能把这些失败直接归因于负偏航。下一轮应分阶段记录末端与把手的相对位姿、开度及执行动作，区分对准、抓握和拉门失败。[训练循环](../door_v1_train.py) · [摆放范围](../door_task/environment.py)
+**失败分析与验证重点。** 每轮 76,161 个窗口，批大小为 64，每轮向上取整为 1,191 批，15 轮共更新 **17,865** 次。训练损失继续下降，但验证控制指标在 ep8 后未刷新最优值。表 2c 中 −20° 和 −10° 的训练成功样本分别只有 0 和 21 条。该组闭环试验使用环境默认随机摆放，偏航为基准角 ±0.15 rad，范围小于采集网格，不能把这些失败直接归因于负偏航。分析这组历史失败时，需分阶段记录末端与把手的相对位姿、开度及执行动作，区分对准、抓握和拉门失败。[训练循环](../door_v1_train.py) · [摆放范围](../door_task/environment.py)
 
 ### 4.4 工程质量与单元测试
 
-**表 4f　六个模块的本地回归测试**
+**表 4f　七个模块的本地回归测试（2026-12-25）**
 
 | 测试文件 | 通过 / 总数 | 覆盖内容 |
 | --- | ---: | --- |
-| [`door_task/test_scripted_policy.py`](../door_task/test_scripted_policy.py) | 5/5 | 固定与偏移门开门、右门几何、腕部起姿、截断接近失败。 |
-| [`door_task/test_sensors.py`](../door_task/test_sensors.py) | 1/1 | 抓握和环境重置时的训练传感器输出。 |
-| [`test_door_planner.py`](../test_door_planner.py) | 51/51 | 模态、镜像、探索选项、进度标签、数据分割与混训窗口、单腕编码、iCEM、actor、目标游标与代价。 |
-| [`test_robot_hal.py`](../test_robot_hal.py) | 36/36 | 安全限幅与告警、时间戳同步、仿真滞后、真实接口持位及镜像。 |
-| [`test_jaka_adapter.py`](../test_jaka_adapter.py) | 29/29 | 位姿转换、伺服插值和异常清理、夹爪报文及读回、RealSense 流与硬件 CLI 路由。 |
+| [`door_task/test_jaka_robot.py`](../door_task/test_jaka_robot.py) | 7/7 | 六轴连杆与限位、夹爪及腕部相机、十门视野、柔顺卸力及力保护回退。 |
+| [`door_task/test_scripted_policy.py`](../door_task/test_scripted_policy.py) | 7/7 | 固定与偏移门开门、右门几何、腕部起姿、截断接近失败。 |
+| [`door_task/test_sensors.py`](../door_task/test_sensors.py) | 4/4 | 抓握和环境重置时的训练传感器输出。 |
+| [`test_door_planner.py`](../test_door_planner.py) | 83/83 | 模态、镜像、探索选项、进度标签、数据分割与混训窗口、单腕编码、iCEM、actor、目标游标与代价。 |
+| [`test_robot_hal.py`](../test_robot_hal.py) | 45/45 | 安全限幅与告警、时间戳同步、仿真滞后、真实接口持位及镜像。 |
+| [`test_jaka_adapter.py`](../test_jaka_adapter.py) | 32/32 | 位姿转换、伺服插值和异常清理、夹爪报文及读回、RealSense 流与硬件 CLI 路由。 |
 | [`test_teleop_collect.py`](../test_teleop_collect.py) | 31/31 | 采集输入、回合保存和撤销、原子 HDF5、单腕数据、QA 与训练窗兼容。 |
-| **合计** | **153/153** | 六个模块全部通过。 |
+| **合计** | **209/209** | 七个模块全部通过。 |
 
 ```bash
 MUJOCO_GL=egl PYTHONPATH=. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
   .venv/bin/python -m unittest -v \
-  door_task.test_scripted_policy door_task.test_sensors \
+  door_task.test_jaka_robot door_task.test_scripted_policy door_task.test_sensors \
   test_door_planner test_robot_hal test_jaka_adapter test_teleop_collect
 ```
 
 JAKA `--dry-run` 合成检查通过，PGI 预设下输出 **10** 个控制步、**60** 次模拟伺服调用、**14** 帧 Modbus 报文，单腕 RGB 形状为 `[256, 256, 3]`，各保护及超时计数均为 0。伺服与力保护实机状态仍须现场验证。[合成自检](../jaka_adapter.py)
+
+### 4.5 第四阶段：真实 6-DOF JAKA Zu 5 + 7-DOF Panda 跨本体原生 RGB-D 联合训练与零超力验收
+
+**本体与控制。** 在 MuJoCo / robosuite 中，按 `JAKARobotics/jaka_ros2` 的官方 URDF 和 7 个 STL 网格构建六轴 `JakaZu5`，配备大寰 DH-Robotics PGI-140-80 平行夹爪（工具质量 1.16 kg，行程 80 mm，哑黑外壳 95×61.7×86 mm）和支架式 RealSense 腕部 RGB-D 相机。右置把手门采用铰链侧基座布局（`hinge_side`）。柔顺 OSC 使用 `kp=75`、`dr=1.2`，对准阶段用 20 个控制步将目标位置从把手前方 90 mm 平滑推进至抓取点。`WristForceLimiter` 以 500 Hz 监测腕部载荷，通过雅可比投影卸力，必要时回退到 `torque_compensation`。力与力矩触发阈值保持 **45.0 N / 12.0 N·m**。[本体](../door_task/jaka_robot.py) · [腕力保护](../door_task/sensors.py)
+
+**脚本验收。** [`verify_jaka.py`](../door_task/verify_jaka.py) 在四扇门的 −20°、−10°、0°、+10°、+20° 五档偏航下完成 **20/20** 次开门。机械臂与门板碰撞 **0** 次，在 **138,825** 个物理子步中力保护触发 **0** 次，峰值 **25.20 N / 3.22 N·m**。最小可操作度为 0.0315，最小关节限位余量为 0.720 rad（41.3°）。HAL 的 1.16 kg 静态重力补偿检查残差为 0.000 N。另在[十门复位视野测试](../door_task/test_jaka_robot.py)中，腕部相机可见把手 **50/50**。
+
+**表 4g　原生腕部 RGB-D 数据集**
+
+| 数据目录 | 主回合质检通过 | 主回合 >45 N | 主回合峰值力 / 力矩 | 柔顺探索成功 |
+| --- | ---: | ---: | ---: | ---: |
+| `outputs/door_jaka_zu5_v2` | 453/500 | 0/500 | 32.2 N / 6.17 N·m | 88/120 |
+| `outputs/door_panda_v2` | 500/500 | 0/500 | 39.3 N / 2.03 N·m | 114/120 |
+
+主回合采用上述等间距五档偏航网格，两个本体各档实际采集数依次均为 99、106、98、91、106。训练按本体和偏航均衡采样。主回合保存 256×256 `float32` 深度和 256×256×3 `uint8` RGB。每套数据另含 120 条柔顺探索轨迹，每条最多 320 步，成功可提前结束。统计分别来自 `manifest.csv` 与 `explore_v1.h5`。
+
+**联合训练。** DoorJEPA v3 共享 `wrist_rgbd` 视觉编码和 11 维 `eef_only` 状态。`depth_tower` 单独编码原生腕部深度。接近把手时，机械臂一旦停住，相邻帧差 `wrist_t - wrist_{t-1}` 就趋近于零。恢复首帧 `wrist_0` 作为参照后，模型仍可观测相对起点的位移，解除了预抓取位置的零速度死锁。Sim-to-Real 增强对 RGB 和深度使用同一像素变换，另对 RGB 做颜色扰动与通道混合。跨本体配对采用较低比例，参数为 `cross_embodiment_prob=0.10`、`align_weight=0.5`、`same_actor_weight=0.50`、`paired_actor_weight=0.35`、`xyz_jitter=0.004`。[编码与增强](../door_lewm.py) · [训练配置](https://github.com/JustinHoffmanZhang/LeWM_Door_Handle_Manipulation/blob/e2074aa01f90e68a5e603adbf11dd6c16c84af77/metrics.json)
+
+**表 4h　严格 `--safety-abort` 闭环验收（45.0 N / 12.0 N·m）**
+
+| 权重 · 本体 · 规划器 · 设备 | 成功率 | 分门成功数（`door01`、`door07`、`door09`、`door10`） | 力保护 | 工作空间保护 | 超时 | 峰值力 / 力矩 | 规划 p95（ms） |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| ep10 · JakaZu5 · actor · CUDA | **11/12（91.7%）** | 3/3、3/3、2/3、3/3 | 0 | 0 | 0 | 32.4 N / 3.10 N·m | 8.35–8.89 |
+| ep10 · JakaZu5 · actor · CPU | 2/3（66.7%） | 仅 `door09` 2/3 | 0 | 0 | 0 | 32.5 N / 3.08 N·m | 19.34–19.67 |
+| ep10 · Panda · actor · CUDA | **11/12（91.7%）** | 3/3、2/3、3/3、3/3 | 0 | 0 | 0 | 25.0 N / 4.06 N·m | 8.45–9.36 |
+| ep11 · Panda · actor · CUDA | **12/12（100.0%）** | 3/3、3/3、3/3、3/3 | 0 | 0 | 0 | 24.9 N / 3.74 N·m | 8.45–8.99 |
+| ep11 · JakaZu5 · actor · CUDA | 9/12（75.0%） | 2/3、2/3、2/3、3/3 | 0 | 0 | 0 | 32.1 N / 3.30 N·m | 8.43–9.00 |
+| ep11 · JakaZu5 · actor · CPU | 2/3（66.7%） | 仅 `door09` 2/3 | 0 | 0 | 0 | 29.0 N / 2.78 N·m | 19.18–19.34 |
+| ep11 · JakaZu5 · iCEM · CUDA | 6/12（50.0%） | 2/3、2/3、2/3、0/3 | 0 | 0 | 4 | 35.3 N / 5.55 N·m | 29.77–30.96 |
+
+数据来自 `outputs/icem/v3_cross_embodiment/`。每门使用种子 3000–3002，保护与超时列分别累加 `force_trips`、`workspace_trips`、`overruns`，时延列为逐回合规划 p95 的范围。CPU 只测 `door09`，单独统计。
+
+**权重与规划器选择。** 同一套 ep10 权重在两种本体合计成功 **22/24**，优于 ep11 的 21/24。ep11 在 Panda 上全胜，但 JakaZu5 少成功两次。在 ep11 的 JakaZu5 CUDA 对照中，柔顺 RGB-D 控制下 actor 比 iCEM 多成功 3 次，规划超时从 4 次降至 0 次。按逐回合 p95 的最高值比较，iCEM 耗时约为 actor 的 **3.4 倍**（30.96 / 9.00）。
 
 ## 5. 真机移植架构设计与实验室硬件适配
 
@@ -389,6 +429,8 @@ flowchart TD
 
 ### 5.3 实机采集、少样本混训与首次调试
 
+**适用范围。** 本节保留第三阶段 `door_jaka_v1` 单腕 RGB 的容量估算和调试命令。第四阶段已补齐负偏航覆盖，原生 RGB-D 的数据规模与评估权重见 §4.5。实机部署前需核对 §7 的标定项。
+
 **采集策略。** 首次标定时记录安全起姿、接近点、预抓取、闭爪、下压解锁及外拉终点。先用手柄或键盘录制少量可复查的成功演示，再根据关键点编写分段脚本。从核准的小范围起点偏移开始，利用末端反馈跟踪目标，以实测开度判断抓握，以门角或操作员标签确认成功。回放时保留安全限幅、异常持位和人工接管，先验证空行程，再采接触轨迹。每个回合保存起点、光照或反光条件、传感时差、开度及失败原因，用独立采集批次留出真机验证和测试。脚本采集可通过 `TeleopInput` 扩展复用记录和 QA。[采集接口](../teleop_collect.py) · [JAKA 示教接口](../jaka_adapter.py)
 
 **表 5c　采集预算与验证计划（拟议）**
@@ -398,7 +440,7 @@ flowchart TD
 | **15–30 条真机标定回合** | 覆盖腕部外参、TCP 与开度刻度，观察金属反光、真实锁舌阻力及近场抓取的偏差。 | 核查时序与关键帧，按起点和照明评估重复性。 |
 | **20–30 条有效真机演示** | 最小可用微调计划，优先覆盖抓握、解锁、外拉的完整成功轨迹。标定回合满足 QA 且具备成功标签时可纳入。 | 按回合留出独立真机验证集，比较微调前后的闭环完成率与抓握失败类型。 |
 | **50–80 条有效真机演示** | 推荐采集预算，覆盖不同起点、朝向、光照及接触条件，增强低成功率区域。 | 分批增加数据，查看留出场景性能及误差区间。 |
-| **2,000–2,500 条仿真主回合** | 仿真扩容的首轮预算，优先补齐负偏航和抓握恢复。按主回合 **4.44 MB/条** 推算约 **8.9–11.1 GB**，加现有探索缓存约 **9.7–11.9 GB**，可按 **10–12 GB** 规划数据空间。 | 使用 `--plan` 检查资源与已有回合，分组比较增加有效成功样本对测试门的贡献。 |
+| **2,000–2,500 条仿真主回合** | 第三阶段单腕 RGB 扩容预算，原计划补齐负偏航和抓握恢复。按主回合 **4.44 MB/条** 推算约 **8.9–11.1 GB**，加现有探索缓存约 **9.7–11.9 GB**，可按 **10–12 GB** 规划数据空间。 | 使用 `--plan` 检查资源与已有回合，分组比较增加有效成功样本对测试门的贡献。 |
 
 表 5c 的预算分阶段使用，不直接相加。设置 `--real-ratio 0.3` 后，每轮抽取的仿真与真机窗口数之比约为 7∶3。`MixedWindows` 在真机窗口不足时重复采样。`--real-data` 模式按真机验证集选权重，仿真测试集用于回归检查。
 
@@ -455,30 +497,37 @@ flowchart TD
 | 项目总览 | [`README.md`](../README.md)、[`requirements.txt`](../requirements.txt)、[`.gitmodules`](../.gitmodules)、[`.gitignore`](../.gitignore)、[`pyrightconfig.json`](../pyrightconfig.json) | 项目与基线复现、依赖、子模块、产物忽略及静态分析配置。 |
 | 上游模型 | [`lewm/`](../lewm) | 依赖 LeWM 子模块，`module.py` 提供 `ARPredictor`、`SIGReg` 等组件，`jepa.py` 支持 v2，`train.py` 与 `eval.py` 为上游入口。 |
 | 门与场景 | [`door_scenes.py`](../door_scenes.py)、[`door_task/environment.py`](../door_task/environment.py)、[`door_task/assets/lever_door.xml`](../door_task/assets/lever_door.xml) | `DoorScene`、`SCENES`、`scene_for`、`LeverDoorObject`、`DoorHandleEnv`、`make_env`，以及把手、斜舌与铰链 MJCF。 |
+| 六轴本体与工具 | [`door_task/jaka_robot.py`](../door_task/jaka_robot.py)、[`door_task/assets/jaka_zu5/`](../door_task/assets/jaka_zu5/)、[`door_task/assets/grippers/pgi_140_80.xml`](../door_task/assets/grippers/pgi_140_80.xml) | 注册 JakaZu5，加载 URDF、STL 对应的 MJCF 模型及 PGI-140-80 夹爪与腕部相机。 |
+| 六轴验收 | [`door_task/verify_jaka.py`](../door_task/verify_jaka.py)、[`door_task/test_jaka_robot.py`](../door_task/test_jaka_robot.py) | `.venv/bin/python -m door_task.verify_jaka` 复跑四门五档偏航。单元测试另覆盖十门视野及力保护。 |
 | 仿真脚本与传感 | [`door_task/scripted_policy.py`](../door_task/scripted_policy.py)、[`door_task/sensors.py`](../door_task/sensors.py)、[`door_task/check.py`](../door_task/check.py)、[`door_task/__init__.py`](../door_task/__init__.py) | `ScriptedDoorPolicy`、`install_sensors`、`training_observation`、门锁夹具及环境验证和环境导出入口。 |
 | 环境说明 | [`door_task/README.md`](../door_task/README.md)、[`door_task/NOTICE.md`](../door_task/NOTICE.md)、[`door_task/LICENSE.robosuite`](../door_task/LICENSE.robosuite) | 环境使用、传感格式与许可证。 |
 | 主采集 | [`door_v1.py`](../door_v1.py)、[`create_dataset.sh`](../create_dataset.sh)、[`create_jaka_dataset.sh`](../create_jaka_dataset.sh)、[`replace_door_dataset.sh`](../replace_door_dataset.sh) | `collect_one`、`collect`、`inspect`、存储预检及恢复采集。JAKA 入口默认采集 **800** 条，使用至多 **16** 个工作进程。 |
 | 训练 | [`door_lewm.py`](../door_lewm.py)、[`door_v1_train.py`](../door_v1_train.py)、[`train_full.sh`](../train_full.sh)、[`train_jaka.sh`](../train_jaka.sh) | `DoorJEPA`、`SpatialTower`、`episode_progress`、探索缓存、`Windows`、`MixedWindows`、`objective`、`fit` 和模型发布。 |
+| 跨本体流水线 | [`run_jaka_v2_tonight.sh`](../run_jaka_v2_tonight.sh) | 双本体采集、原生腕部 RGB-D 联合训练与严格保护下的四门 actor 评估。脚本默认规模与表 4g 有差异，本次训练参数见 §1 对应提交的 `metrics.json`。 |
 | 控制 | [`CEM_Control`](../CEM_Control)、[`CEM_Control.py`](../CEM_Control.py)、[`door_planner.py`](../door_planner.py)、[`cem_viewer.py`](../cem_viewer.py) | 启动脚本，`DoorCost`、`advance_target_cursor`、`DoorICEM`、`ActorPlanner`、`CEMViewer`。 |
 | HAL 与设备 | [`robot_hal.py`](../robot_hal.py)、[`jaka_adapter.py`](../jaka_adapter.py)、[`teleop_collect.py`](../teleop_collect.py) | 安全、传感缓冲、真机 SDK 适配、手柄与键盘输入、HDF5 采集和 QA。 |
 | 接近阶段标签与可行性 | [`prepare_approach_pose.py`](../prepare_approach_pose.py)、[`train_approach_pose.py`](../train_approach_pose.py)、[`approach_candidates.py`](../approach_candidates.py)、[`train_frozen_pregrasp.py`](../train_frozen_pregrasp.py) | 位姿误差标签、接近位姿头、候选动作采样、冻结特征的预抓取训练。 |
 | 接近诊断与评分 | [`diagnose_handle_approach.py`](../diagnose_handle_approach.py)、[`evaluate_oracle_cem.py`](../evaluate_oracle_cem.py)、[`evaluate_approach_ranking.py`](../evaluate_approach_ranking.py)、[`evaluate_pregrasp_goals.py`](../evaluate_pregrasp_goals.py) | 诊断潜在代价、对照真值目标、候选排序和预抓取目标评价。 |
 | 分岔与检索对照 | [`branch_pilot.py`](../branch_pilot.py)、[`rank_pregrasp_branches.py`](../rank_pregrasp_branches.py)、[`branch_closed_loop.py`](../branch_closed_loop.py)、[`approach_geometry_control.py`](../approach_geometry_control.py)、[`sweep_approach_retrieval.py`](../sweep_approach_retrieval.py)、[`summarize_branch_pilot.py`](../summarize_branch_pilot.py) | 分岔采集与评分、接近闭环、几何反馈、视觉检索适用范围扫描及汇总。 |
-| 测试 | [`door_task/test_scripted_policy.py`](../door_task/test_scripted_policy.py)、[`door_task/test_sensors.py`](../door_task/test_sensors.py)、[`test_door_planner.py`](../test_door_planner.py)、[`test_robot_hal.py`](../test_robot_hal.py)、[`test_jaka_adapter.py`](../test_jaka_adapter.py)、[`test_teleop_collect.py`](../test_teleop_collect.py) | 六模块覆盖明细和复现命令见 §4.4。 |
-| 本地实验档案 | `outputs/door_v1/`、`outputs/door_handles_v2/`、`outputs/door_jaka_v1/`、`outputs/{icem,cem}/` | 历史单门、两代多门数据、模型与控制结果，当前训练产物在 `outputs/*/full/*/`，三文件模型快照见 §1。 |
+| 测试 | [`door_task/test_jaka_robot.py`](../door_task/test_jaka_robot.py)、[`door_task/test_scripted_policy.py`](../door_task/test_scripted_policy.py)、[`door_task/test_sensors.py`](../door_task/test_sensors.py)、[`test_door_planner.py`](../test_door_planner.py)、[`test_robot_hal.py`](../test_robot_hal.py)、[`test_jaka_adapter.py`](../test_jaka_adapter.py)、[`test_teleop_collect.py`](../test_teleop_collect.py) | 七个模块的覆盖明细和复现命令见 §4.4。 |
+| 本地实验档案 | `outputs/door_v1/`、`outputs/door_handles_v2/`、`outputs/door_jaka_v1/`、`outputs/door_jaka_zu5_v2/`、`outputs/door_panda_v2/`、`outputs/{icem,cem}/` | 历史基线、双本体数据与控制结果。第四阶段闭环 JSON 在 `outputs/icem/v3_cross_embodiment/`，训练产物在 `outputs/*/full/*/`，三文件模型快照见 §1。 |
 | 研究与期末材料 | [`report/Meeting1/`](Meeting1)、[`biweeklyreport.md`](../biweeklyreport.md)、[`report/Final_Report.md`](Final_Report.md) | 项目启动资料、双周进展、期末总结报告与期末汇报提纲。 |
 
 ## 7. 当前不足与后续工作路线图
+
+**仿真已完成。** 六轴 JAKA Zu 5 建模、负偏航覆盖、原生腕部深度和零超力闭环控制均已通过第四阶段验收。§4.5 所测 MuJoCo 轨迹可达，未遇到关节限位、奇异点或臂与门板碰撞。上述结论限于已测场景，真机仍需独立验证。
+
+**实机标定与域差异。** [`JakaZu5DoorAdapter.from_sim_calibration()`](../jaka_adapter.py) 使用 `JakaConfig`，其中 `tool_mass_kg=1.16` 与 80 mm 行程已和仿真一致。[仿真夹爪](../door_task/assets/grippers/pgi_140_80.xml)的法兰至 TCP 偏移为 **160 mm**，`JakaConfig.tcp_offset_z_m` 默认值为 **150 mm**。后者仅作元数据，须现场核对控制器实际启用的 TCP。剩余光学差异包括相机外参、反光与近距深度缺测，接触差异包括指垫摩擦、夹爪受阻时的实际开度和锁舌阻力。
 
 **表 7　后续任务与验收依据**
 
 | 阶段 | 优先工作 | 可交付的验收证据 |
 | --- | --- | --- |
-| **进实验室前** | 优先补齐负偏航成功轨迹。固定权重、设备、参考与种子，分别复测图像滞后和 anchor 系数。同步记录相对位姿、执行动作、告警时刻与实际周期。 | 带权重提交、参数和逐回合记录的 JSON，以及按阶段与种子统计的失败原因。 |
-| **实验室中期** | 标定相机外参、基座变换、TCP、夹爪有效开度及回读，验证原生保护和软件持位。完成真机命令入口、示教点回放及门角标签。采集首批目标域数据，比较仿真预训练、混训后的 CPU actor 与可用 GPU iCEM。 | 设备标定记录、HDF5/QA、留出真机开门结果，以及端到端周期、图像延迟、保护与接管日志。 |
-| **长期研究** | 接入腕部深度并检验近距可用区间、反光缺测与 RGB-D 对齐，对 Y/Z 定位误差做同起点深度消融。研究在现场反馈下的受限在线残差适配、跨实体门泛化，以及夹爪真实反馈对抓握时序的贡献。 | 同硬件的 RGB / RGB-D 对照、跨门和跨光照测试、残差关闭与开启的配对结果及回退记录。 |
+| **实验室标定** | 实测基座变换、TCP、夹爪有效开度与回读、腕部相机外参。核对实际工具负载、腕力信号、原生保护及软件持位。 | 标定记录、开度与腕力实测曲线、保护与接管日志。 |
+| **实机部署与验收** | 接通真机闭环、示教点回放及门角标签。按表 5c 采集目标域数据，比较 ep10 actor 与少样本混训后的表现，记录各操作阶段的失败原因。 | HDF5 质检、独立留出真机回合的开门成功率、端到端周期、图像延迟与保护计数。 |
+| **长期研究** | 检验真实腕部深度的近距可用区间、反光缺测与 RGB-D 对齐，比较相同起点的 Y/Z 定位误差。研究跨实体门泛化、夹爪反馈对抓握时序的影响和受限在线残差适配。 | 同硬件的 RGB / RGB-D 对照、跨门和跨光照测试、残差关闭与开启的配对结果及回退记录。 |
 
-双视角方案在两扇测试门上合计成功 5/6。单腕相机方案在 CPU 上完成了 `door09` 的 2/3 回合，但在 CUDA 四门评估中，两种控制器都未能打开 `door01` 和 `door10`。下一步优先验证**真实开度与保护信号、端到端闭环周期、独立真机回合的开门成功率**。
+下一阶段以 **ep10 跨本体 actor** 为仿真对照。实机验收重点是**真实开度与保护信号、端到端闭环周期、独立真机回合的开门成功率**。
 
 ## 附录：期末汇报 PPT 建议提纲（10 页）
 
@@ -491,6 +540,6 @@ flowchart TD
 | 5 | DoorJEPA 如何选择动作？ | [§3.1 图 1、表 3b](#31-第一阶段从固定视角基线到-doorjepa-v3) | 沿图讲解多模态编码、五步预测、actor 提案与 iCEM 筛选。 |
 | 6 | 双视角模型在测试门上表现如何？ | [§4.1 表 4a、4b](#41-训练过程与权重选择)、[§4.2 表 4c](#42-固定视角基线与双视角闭环控制) | 说明 ep5 的选择依据，分列四门 10/12 与测试门 5/6。 |
 | 7 | 单腕相机如何对齐抓握进度？ | [§3.2 表 3c 与错位实例](#32-第二阶段jaka-右门单腕相机的四项排查) | 用首次闭爪索引 17 → 123 解释参考帧 68 → 2。 |
-| 8 | 搜索带来多少收益和时延？ | [§4.3 表 4d、4e](#43-jaka-右门单腕相机闭环与失败分析) | 同设备比较 5/12 与 3/12，并列 p95、告警与超时，CPU 结果单列。 |
+| 8 | 两阶段的搜索收益和时延有何差异？ | [§4.3 表 4d、4e](#43-jaka-右门单腕相机闭环与失败分析) | 对照第三阶段 Panda 代理仿真与 §4.5 表 4h 的六轴仿真，分别比较同权重下的 actor 和 iCEM。 |
 | 9 | 从仿真到真机还缺什么？ | [§5.1 表 5a](#51-实验室配置与选型)、[§5.2 图 2、表 5b](#52-软件分层安全与待接线接口) | 沿虚线指出待集成接口，说明开度回读、力保护与周期限制。 |
-| 10 | 本学期完成了什么，下一步如何验收？ | [§4.4 表 4f](#44-工程质量与单元测试)、[§5.3 表 5c](#53-实机采集少样本混训与首次调试)、[§7 表 7](#7-当前不足与后续工作路线图) | 总结 153 项测试和合成自检，给出真机采集预算与独立验收指标。 |
+| 10 | 本学期完成了什么，下一步如何验收？ | [§4.4 表 4f](#44-工程质量与单元测试)、[§5.3 表 5c](#53-实机采集少样本混训与首次调试)、[§7 表 7](#7-当前不足与后续工作路线图) | 总结 ep10 跨本体 22/24、零超力、209 项测试和合成自检，给出真机采集预算与独立验收指标。 |

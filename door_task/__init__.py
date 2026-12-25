@@ -1,4 +1,4 @@
-"""Panda manipulation of a passive lever handle and mechanically latched door."""
+"""Panda and JAKA Zu 5 manipulation of a passive lever handle and mechanically latched door."""
 
 from .environment import DoorHandleEnv, make_env
 

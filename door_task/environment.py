@@ -19,7 +19,7 @@ from robosuite.utils.placement_samplers import UniformRandomSampler
 
 
 from door_scenes import SCENES
-from .sensors import CAMERAS, install_sensors, robot_observables, training_observation
+from .sensors import CAMERAS, WristForceLimiter, install_sensors, robot_observables, training_observation
 
 TASK_STATE_FIELDS = (
     "door_angle", "door_velocity", "handle_angle", "handle_velocity",
@@ -141,12 +141,22 @@ class DoorHandleEnv(Door):
                  randomize_placement=False, success_angle=np.pi / 3,
                  success_hold_seconds=0.25, scene=None, handle_height_offset=None,
                  door_hand="left", wrist_gaze_init=False, wrist_only=False, camera_depths=None,
-                 right_base_layout: str = "legacy", compliant_osc: bool = False):
+                 right_base_layout: str = "legacy", compliant_osc: bool = False,
+                 robot: str = "Panda", inner_force_limit: bool = False):
+        if robot not in ("Panda", "JakaZu5"):
+            raise ValueError(f"Unknown robot: {robot}")
+        self.robot_name = robot
+        self.inner_force_limit = inner_force_limit or compliant_osc
+        if robot == "JakaZu5":
+            from . import jaka_robot  # Register before robosuite constructs the robot.
+
         if door_hand not in ("left", "right"):
             raise ValueError(f"Unknown door hand: {door_hand}")
         self.door_hand = door_hand
         if right_base_layout not in ("legacy", "hinge_side"):
             raise ValueError(f"Unknown right base layout: {right_base_layout}")
+        if robot == "JakaZu5" and door_hand == "right":
+            right_base_layout = "hinge_side"
         self.right_base_layout = right_base_layout
         self.compliant_osc = compliant_osc
         self.wrist_gaze_init = wrist_gaze_init
@@ -174,13 +184,15 @@ class DoorHandleEnv(Door):
         self._previous_state = None
         self._contact_flags = None
         self._physics_events = []
-        config = load_composite_controller_config(robot="Panda")
+        config = load_composite_controller_config(robot="UR5e" if robot == "JakaZu5" else "Panda")
+        if robot == "JakaZu5":
+            config["body_parts"]["right"]["uncouple_pos_ori"] = False
         # Specify the coordinate frame instead of relying on version defaults.
         config["body_parts"]["right"]["input_ref_frame"] = "world"
         if compliant_osc:
             config["body_parts"]["right"].update(kp=75, damping_ratio=1.2)
         super().__init__(
-            robots="Panda", controller_configs=config, initialization_noise=None,
+            robots=robot, controller_configs=config, initialization_noise=None,
             use_latch=True, use_object_obs=True, use_camera_obs=camera_obs,
             has_renderer=False, has_offscreen_renderer=camera_obs,
             camera_names=camera_names, camera_depths=camera_obs and camera_depths,
@@ -191,16 +203,26 @@ class DoorHandleEnv(Door):
 
     def _load_model(self):
         ManipulationEnv._load_model(self)
-        panda = self.robots[0]
+        arm = self.robots[0]
         hinge_side = self.door_hand == "right" and self.right_base_layout == "hinge_side"
-        if self.wrist_gaze_init:
-            panda.init_qpos = WRIST_GAZE_QPOS["right_hinge" if hinge_side else self.door_hand]
-        robot = panda.robot_model
+        if self.wrist_gaze_init and self.robot_name == "Panda":
+            arm.init_qpos = WRIST_GAZE_QPOS["right_hinge" if hinge_side else self.door_hand]
+        robot = arm.robot_model
         table_base = robot.base_xpos_offset["table"](self.table_full_size[0])
         # Leave elbow clearance while following the lowered lever around the hinge.
         right = self.door_hand == "right"
         base_offset = [-0.02, 0.25, 0.0] if right else [-0.14, -0.15, 0.0]
-        if hinge_side:
+        if self.robot_name == "JakaZu5":
+            from .jaka_robot import JAKA_HINGE_BASE_POS, JAKA_WRIST_GAZE_QPOS_RIGHT
+            base = JAKA_HINGE_BASE_POS.copy()
+            gaze = JAKA_WRIST_GAZE_QPOS_RIGHT.copy()
+            if not right:
+                # Reflect the pedestal and solve the opposite elbow branch.
+                base[0] = 2 * self.table_offset[0] - base[0]
+                gaze = np.array([-0.505580, 1.026406, -1.532197, 2.745162, 0.728959, 2.327508])
+            robot.set_base_xpos(base)
+            arm.init_qpos = gaze
+        elif hinge_side:
             robot.set_base_xpos(np.array([0.300, -0.150, table_base[2]]))
             robot.set_base_ori(np.array([0.0, 0.0, np.pi]))
         else:
@@ -213,6 +235,12 @@ class DoorHandleEnv(Door):
         if hinge_side:
             camera_pos = np.array([-1.6, 0.9, 1.8])
             camera_target = [-0.15, -0.15, 1.0]
+        if self.robot_name == "JakaZu5":
+            camera_pos = np.array([-1.18, 1.12, 1.36])
+            camera_target = [0.00, 0.00, 1.16]
+            if not right:
+                camera_pos[0] = 2 * self.table_offset[0] - camera_pos[0]
+                camera_target[0] = 2 * self.table_offset[0]
         camera_z = camera_pos - camera_target
         camera_z /= np.linalg.norm(camera_z)
         camera_x = np.cross([0, 0, 1], camera_z)
@@ -258,6 +286,7 @@ class DoorHandleEnv(Door):
         self._latch_geoms = ids([prefix + "latch_tip"])
         self._frame_geoms = ids([prefix + "l_frame", prefix + "r_frame", prefix + "strike", prefix + "jamb_upper", prefix + "jamb_lower", prefix + "top_frame"])
         gripper = self.robots[0].gripper["right"]
+        self.force_limiter = WristForceLimiter(self) if self.inner_force_limit else None
         self._left_geoms = ids(gripper.important_geoms["left_finger"])
         self._right_geoms = ids(gripper.important_geoms["right_finger"])
 
@@ -277,6 +306,11 @@ class DoorHandleEnv(Door):
         self._previous_state = None
         self._contact_flags = None
         self._physics_events = []
+        if self.robot_name == "JakaZu5":
+            # Match the open slide positions after robosuite zeros command history.
+            self.robots[0].gripper["right"].current_action.fill(1.0)
+        if self.force_limiter:
+            self.force_limiter.reset()
 
     def reset(self):
         obs = super().reset()
@@ -308,14 +342,19 @@ class DoorHandleEnv(Door):
             @sensor(modality=modality)
             def depth_m(cache):
                 depth = get_real_depth_map(self.sim, read_buffer(cache)).astype(np.float32)
-                # Drop only the singleton channel. Keep the existing dual-camera schema.
-                return depth.squeeze(-1) if self._wrist_only_camera and depth.ndim == 3 else depth
+                # Keep the existing dual-camera Panda schema.
+                native = self._wrist_only_camera or (self.robot_name == "JakaZu5" and cam_name == CAMERAS[1])
+                return depth.squeeze(-1) if native and depth.ndim == 3 else depth
 
             readers[index] = depth_m
             names[index] = cam_name + "_depth_m"
         return readers, names
 
     def _update_observables(self, force=False):
+        # step2 has populated the force sensors. A forced observation after
+        # forward() is not another 2 ms sample.
+        if not force and self.force_limiter:
+            self.force_limiter.measure()
         if force or not self._wrist_only_camera:
             return super()._update_observables(force=force)
         # The reset and post-step updates render the final observation already.
@@ -368,7 +407,15 @@ class DoorHandleEnv(Door):
             self._physics_events = []
         # robosuite calls this after collision detection at every 0.002 s step.
         self._record_contact_events()
+        if policy_step and self.force_limiter and self.robot_name == "JakaZu5" and (
+                self._contact_flags["left_finger_contacts"] or self._contact_flags["right_finger_contacts"]):
+            # A large commanded rotation can build up angular momentum before
+            # the wrist registers load. Restrict angular lead while grasping.
+            action = action.copy()
+            action[3:6] /= max(1., np.linalg.norm(action[3:6]) / 0.40)
         super()._pre_action(action, policy_step=policy_step)
+        if self.force_limiter:
+            self.force_limiter.apply(self.robots[0].part_controllers["right"])
 
     def get_task_state(self):
         """Ground truth diagnostics at the current physics time, in SI units."""
@@ -431,5 +478,7 @@ class DoorHandleEnv(Door):
         return result
 
 
-def make_env(*, right_base_layout: str = "legacy", compliant_osc: bool = False, **kwargs):
-    return DoorHandleEnv(right_base_layout=right_base_layout, compliant_osc=compliant_osc, **kwargs)
+def make_env(*, right_base_layout: str = "legacy", compliant_osc: bool = False,
+             robot: str = "Panda", inner_force_limit: bool = False, **kwargs):
+    return DoorHandleEnv(right_base_layout=right_base_layout, compliant_osc=compliant_osc,
+                         robot=robot, inner_force_limit=inner_force_limit, **kwargs)

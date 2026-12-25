@@ -18,6 +18,23 @@ from .sensors import training_observation
 
 
 class TrainingSensorTests(unittest.TestCase):
+    def test_jaka_native_proprio_and_depth(self):
+        env = make_env(robot="JakaZu5", door_hand="right", camera_obs=True,
+                       training_sensors=True, wrist_only=True, camera_depths=True)
+        self.addCleanup(env.close)
+        for obs in (env.reset(), env.step(np.r_[np.zeros(6), 1.])[0]):
+            sample = training_observation(obs)
+            self.assertEqual(sample["proprio"].shape, (21,))
+            expected = np.r_[obs["robot0_joint_pos"], obs["robot0_joint_vel"],
+                             obs["robot0_eef_pos"], obs["robot0_eef_quat_site"],
+                             sum(obs["robot0_gripper_qpos"]), sum(obs["robot0_gripper_qvel"])]
+            np.testing.assert_allclose(sample["proprio"], expected, atol=1e-6)
+            depth = sample["depth_m_wrist"]
+            self.assertEqual(depth.dtype, np.float32)
+            self.assertEqual(depth.shape, (256, 256))
+            self.assertTrue(np.all(np.isfinite(depth) & (depth > 0)))
+            self.assertLess(depth[128, 128], 1.0)
+
     def test_native_wrist_depth(self):
         env = make_env(camera_obs=True, training_sensors=True, wrist_only=True, camera_depths=True)
         self.addCleanup(env.close)

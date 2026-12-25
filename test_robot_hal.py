@@ -5,6 +5,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -12,7 +13,7 @@ from scipy.spatial.transform import Rotation
 
 from robot_hal import (
     DoorRobotAdapter, MirrorDoorAdapter, RealRobotAdapter, SafetyConfig, SafetyGuard,
-    SimDoorAdapter, TimestampedSensorBuffer,
+    SimDoorAdapter, TimestampedSensorBuffer, _wrist_rotation,
 )
 
 
@@ -37,6 +38,8 @@ class SafetyGuardTests(unittest.TestCase):
             {"tare_wrench": "yes"},
             {"enable_admittance": 1},
             {"admittance_gain_per_n": -1},
+            {"admittance_rate_gain": -0.001},
+            {"admittance_rate_horizon_s": np.inf},
             {"tool_mass_kg": np.nan},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
@@ -87,10 +90,11 @@ class SafetyGuardTests(unittest.TestCase):
         self.assertEqual(guard.workspace_trips, 2)
 
     def test_invalid_proprio_shapes_trip_and_zero_translation(self):
-        for shape in ((), (3,), (16,), (1, 9), (17, 3), (1, 23)):
+        for shape in ((), (3,), (16,), (20,), (22,), (1, 9), (17, 3), (1, 23)):
             with self.subTest(shape=shape):
                 guard = SafetyGuard()
                 obs = {"proprio": np.zeros(shape)}
+                self.assertIsNone(_wrist_rotation(np.ones(shape)))
                 self.assertEqual(guard.process_observation(obs)[1:], (True, "invalid_eef_position_shape"))
                 safe = guard.filter_action([0.8, 0, 0, 0.3, 0, 0, 1])
                 np.testing.assert_allclose(safe, [0, 0, 0, 0.3, 0, 0, 1])
@@ -149,9 +153,38 @@ class SafetyGuardTests(unittest.TestCase):
         self.assertEqual(guard.process_observation({"wrist_wrench": [45, 0, 0, 12, 0, 0]})[1:],
                          (False, None))
 
+    def test_common_pose_tail_gravity_admittance_and_hinge_side_workspace(self):
+        rot = Rotation.from_euler("xyz", [0.5, -0.6, 0.7])
+        tail = np.r_[0.40, -0.15, 1.1, rot.as_quat(), 0.08, -0.01]
+        cfg = SafetyConfig(tool_mass_kg=1.16, enable_admittance=True)
+        self.assertEqual(cfg.eef_min_xyz, (-0.65, -0.65, 0.78))
+        self.assertEqual(cfg.eef_max_xyz, (0.55, 0.45, 1.45))
+        local = rot.inv().apply([0., 26., 0.])
+        wrench = np.r_[local + rot.inv().apply([0., 0., 1.16 * 9.81]),
+                       rot.inv().apply([-8., 0., 0.])]
+        for size in (9, 21, 23, 25):
+            with self.subTest(size=size):
+                guard = SafetyGuard(cfg)
+                p = np.r_[np.arange(size - 9), tail]
+                sample = dict(proprio=p, wrist_wrench=wrench)
+                guard.reset(sample)
+                np.testing.assert_allclose(guard.initial_eef_pos, tail[:3])
+                np.testing.assert_allclose(_wrist_rotation(p), rot.as_matrix())
+                obs, tripped, reason = guard.process_observation(sample)
+                self.assertFalse(tripped, reason)
+                np.testing.assert_allclose(obs["wrist_wrench"][:3], local, atol=1e-6)
+                np.testing.assert_allclose(guard.force_push_world, [0, 26, 0], atol=1e-6)
+                safe = guard.filter_action([.4, .5, 0, -.4, 0, .2, 1])
+                np.testing.assert_allclose(safe, [.4, .3, 0, -.3, 0, .2, 1], atol=1e-6)
+                p[-9] = .55
+                self.assertFalse(guard.process_observation(sample)[1])
+                self.assertEqual(guard.filter_action([1, 0, 0, 0, 0, 0, 1])[0], 0.)
+                p[-9] = .56
+                self.assertEqual(guard.process_observation(sample)[1:], (True, "workspace_limit"))
+
     def test_gravity_and_tare_follow_rotated_wrist(self):
         bias = np.array([2., -1., 3., .1, .2, .3])
-        for compact in (True, False):
+        for size in (9, 21, 23):
             for tare in (True, False):
                 guard = SafetyGuard(SafetyConfig(tool_mass_kg=.52, tare_wrench=tare))
                 for i, angles in enumerate(([0, 0, 0], [90, 0, 0], [-35, 60, 45])):
@@ -160,7 +193,7 @@ class SafetyGuardTests(unittest.TestCase):
                     p[17:21] = rot.as_quat()
                     push = np.array([0, 0, 43 if i else 0])
                     raw = np.r_[rot.inv().apply(push + [0, 0, .52 * 9.81]), np.zeros(3)]
-                    sample = dict(proprio=p[-9:] if compact else p, wrist_wrench=raw + bias * tare)
+                    sample = dict(proprio=p[-size:], wrist_wrench=raw + bias * tare)
                     if not i:
                         guard.reset(sample)
                     obs, tripped, _ = guard.process_observation(sample)
@@ -178,6 +211,67 @@ class SafetyGuardTests(unittest.TestCase):
         self.assertEqual(guard.summary()["admittance_steps"], 1)
         guard.reset()
         self.assertEqual(guard.summary()["admittance_steps"], 0)
+
+    def test_rising_force_brakes_before_deadband_and_releases_on_fall(self):
+        cfg = SafetyConfig(enable_admittance=True, max_action_delta=2)
+        self.assertEqual((cfg.max_force_n, cfg.max_torque_nm), (45., 12.))
+        self.assertEqual((cfg.admittance_rate_gain, cfg.admittance_rate_horizon_s), (.002, .05))
+        guard = SafetyGuard(cfg)
+        action = [.6, .3, 0, 0, 0, 0, 1]
+        p = np.r_[np.zeros(12), 0, 0, 1, 0, 0, 0, 1, .08, 0]
+
+        def sample(t, force):
+            return dict(time_s=t, proprio=p, wrist_wrench=[force, 0, 0, 0, 0, 0])
+
+        guard.reset(sample(0, 10))
+        # 120 N/s predicts 22 N even though 16 N is below the 18 N deadband.
+        self.assertFalse(guard.process_observation(sample(.05, 16))[1])
+        np.testing.assert_allclose(guard.filter_action(action), [.36, .3, 0, 0, 0, 0, 1])
+        np.testing.assert_allclose(guard.filter_action(action, sample(.10, 15)), action)
+        np.testing.assert_allclose(guard.filter_action(action, sample(.15, 15)), action)
+        self.assertEqual(guard.admittance_steps, 1)
+        # A forecast above 45 N suppresses the push but never fabricates a trip.
+        self.assertFalse(guard.process_observation(sample(.2, 32))[1])
+        np.testing.assert_allclose(guard.filter_action(action), [0, .3, 0, 0, 0, 0, 1], atol=1e-7)
+        self.assertEqual(guard.force_trips, 0)
+        # Falling above the deadband still yields to measured force.
+        self.assertAlmostEqual(guard.filter_action(action, sample(.25, 22))[0], .5)
+        self.assertEqual(guard.process_observation(sample(.3, 46))[1:], (True, "force_limit"))
+
+    def test_predicted_hard_contact_overrides_slew_without_commanding_retreat(self):
+        guard = SafetyGuard(SafetyConfig(enable_admittance=True, max_action_delta=.1))
+        p = np.r_[0, 0, 1, 0, 0, 0, 1, .08, 0]
+        low = dict(proprio=p, wrist_wrench=[0, 0, 0, 0, 0, 0], time_s=0.)
+        high = dict(proprio=p, wrist_wrench=[16, 0, 0, 0, 0, 0], time_s=.02)
+        for x, expected in ((.8, 0.), (0., 0.), (-.2, -.2)):
+            with self.subTest(x=x):
+                guard.reset(low)
+                action = [x, .3, 0, 0, 0, 0, -1]
+                guard.filter_action(action)
+                np.testing.assert_allclose(guard.filter_action(action, high),
+                                           [expected, .3, 0, 0, 0, 0, -1])
+
+    def test_rate_uses_sample_interval_and_clears_on_gaps_or_reset(self):
+        guard = SafetyGuard(SafetyConfig(enable_admittance=True))
+        p = np.r_[0, 0, 1, 0, 0, 0, 1, .08, 0]
+        low = dict(proprio=p, wrist_wrench=[10, 0, 0, 0, 0, 0])
+        high = dict(proprio=p, wrist_wrench=[16, 0, 0, 0, 0, 0])
+        action = [.6, 0, 0, 0, 0, 0, 1]
+        for dt in (.2, 0., -.05, np.nan):
+            with self.subTest(dt=dt):
+                guard.reset(dict(low, time_s=0))
+                np.testing.assert_allclose(guard.filter_action(action, dict(high, time_s=dt)), action)
+        guard.reset(low)
+        self.assertAlmostEqual(guard.filter_action(action, high)[0], .36)
+        guard.reset(low)
+        guard.process_observation({"proprio": p})
+        np.testing.assert_allclose(guard.filter_action(action, high), action)
+        guard.reset(low)
+        guard.reset()
+        np.testing.assert_allclose(guard.filter_action(action, high), action)
+        guard = SafetyGuard(SafetyConfig(enable_admittance=True, admittance_rate_gain=0))
+        guard.reset(low)
+        np.testing.assert_allclose(guard.filter_action(action, high), action)
 
     def test_hard_projection_overrides_slew_and_uses_latest_sample(self):
         guard = SafetyGuard(SafetyConfig(enable_admittance=True, max_action_delta=.1))
@@ -263,6 +357,12 @@ class SafetyGuardTests(unittest.TestCase):
 
 
 class TimestampedSensorBufferTests(unittest.TestCase):
+    def test_jaka_full_state_is_preserved(self):
+        buffer = TimestampedSensorBuffer(require_fixed_rgb=False)
+        buffer.push_wrist_rgb(1., np.zeros((2, 2, 3), dtype=np.uint8))
+        buffer.push_robot_state(1., np.arange(21))
+        np.testing.assert_array_equal(buffer.latest_aligned()["proprio"], np.arange(21))
+
     def test_wrist_only_pairs_newest_state_and_copies_both_views(self):
         rgb = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
         depth = np.arange(8, dtype=np.float32).reshape(2, 4)
@@ -480,6 +580,21 @@ class SimDoorAdapterTests(unittest.TestCase):
         cls.addClassCleanup(cls.env.close)
         cls.training_observation = staticmethod(training_observation)
 
+    def test_tool_mass_detection_is_opt_in_and_respects_overrides(self):
+        self.assertEqual(SimDoorAdapter.default_tool_mass_kg(self.env), .52)
+        self.assertEqual(SimDoorAdapter.default_tool_mass_kg(SimpleNamespace()), 0.)
+        gripper = type("PGI14080Gripper", (), {})()
+        arm = SimpleNamespace(gripper={"right": gripper})
+        self.assertEqual(SimDoorAdapter.default_tool_mass_kg(SimpleNamespace(robots=[arm])), 1.16)
+        env = SimpleNamespace(robots=[SimpleNamespace(name="JakaZu5")])
+        cfg = SafetyConfig()
+        self.assertEqual(SimDoorAdapter(env, cfg).guard.config.tool_mass_kg, 0.)
+        robot = SimDoorAdapter(env, cfg, auto_tool_mass=True)
+        self.assertEqual(robot.guard.config.tool_mass_kg, 1.16)
+        self.assertEqual(cfg.tool_mass_kg, 0.)
+        manual = SafetyConfig(tool_mass_kg=.7)
+        self.assertEqual(SimDoorAdapter(env, manual, auto_tool_mass=True).guard.config.tool_mass_kg, .7)
+
     def test_step_requires_reset(self):
         adapter = SimDoorAdapter(env=self.env)
         with patch.object(self.env, "step") as env_step:
@@ -574,7 +689,8 @@ class MirrorDoorAdapterTests(unittest.TestCase):
         rgb = np.arange(30, dtype=np.uint8).reshape(2, 5, 3)
         depth = np.arange(10, dtype=np.float32).reshape(2, 5)
         reflection = np.diag([-1, 1, 1])
-        for proprio in (compact, np.r_[np.arange(1, 15, dtype=np.float32), compact]):
+        for proprio in (compact, np.r_[np.arange(1, 13, dtype=np.float32), compact],
+                        np.r_[np.arange(1, 15, dtype=np.float32), compact]):
             with self.subTest(size=proprio.size):
                 obs = dict(proprio=proprio, pixels=rgb, pixels_wrist=rgb + 1, depth_m=depth,
                            depth_m_wrist=depth + 1, wrist_wrench=np.arange(1, 7),
@@ -806,7 +922,7 @@ class RealRobotAdapterTests(unittest.TestCase):
         _, _, status = adapter.step(action)
         self.assertEqual(status["safety"]["summary"]["force_trips"], 2)
 
-        adapter.publish(0.1, wrench, xyz=(0.40, 0, 1))
+        adapter.publish(0.1, wrench, xyz=(adapter.guard.config.eef_max_xyz[0] + 0.05, 0, 1))
         _, _, status = adapter.step([1, 0, 0, 0, 0, 0, 0])
         self.assertEqual(status["safety"]["reason"], "force_limit+workspace_limit")
         self.assertEqual(status["safety"]["summary"]["force_trips"], 3)

@@ -1,4 +1,4 @@
-"""Feedback demonstration policy for the simulated Panda lever door (20 Hz)."""
+"""Feedback demonstration policy for the simulated lever door (20 Hz)."""
 
 import argparse
 import json
@@ -24,7 +24,8 @@ class ScriptedDoorPolicy:
 
     def __init__(self, env, obs, *, smooth_align: bool = False):
         self.env = env
-        self.smooth_align = smooth_align or env.compliant_osc
+        self.jaka = env.robot_name == "JakaZu5"
+        self.smooth_align = smooth_align or env.compliant_osc or self.jaka
         data, model = env.sim.data, env.sim.model
         hinge, lever = (model.joint_name2id(name) for name in env.door.joints[:2])
         self.hinge = data.xanchor[hinge].copy()
@@ -40,7 +41,11 @@ class ScriptedDoorPolicy:
         along = np.cross(outward, up)
         top_down = np.column_stack((outward, along, -up))
         self.grasp_rotation = rotation(along, np.deg2rad(-65)) @ top_down
-        self.hinge_side = env.door_hand == "right" and env.right_base_layout == "hinge_side"
+        if self.jaka:
+            self.grasp_rotation = rotation(along, 0.75 - np.pi / 2) @ top_down
+            if env.door_hand == "right":
+                self.grasp_rotation[:, :2] *= -1
+        self.hinge_side = not self.jaka and env.door_hand == "right" and env.right_base_layout == "hinge_side"
         if self.hinge_side:
             # The mirrored wrist swaps the two fingers. Avoid a half-turn about grip Z.
             self.grasp_rotation[:, :2] *= -1
@@ -79,11 +84,15 @@ class ScriptedDoorPolicy:
             lever_angle = min(0.66, max(0.0, state["handle_angle"]) + 0.27, 0.027 * self.stage_steps)
         elif self.stage == "pull":
             lever_angle = 0.64
-            overpull = 0.08 if self.smooth_align else 0.20
+            # Ease into a fixed hold a few degrees beyond the threshold.
+            # Do not keep advancing a relative target after opening the door.
+            remaining = self.env.success_angle - door_angle
             lead = 0.04 if self.smooth_align else 0.06
-            door_angle = min(self.env.success_angle + overpull, door_angle + lead)
-            if self.smooth_align and door_angle >= self.env.success_angle:
-                self.integral *= 0.6  # Bleed off accumulated pull during the hold.
+            if remaining < lead:
+                self.integral *= 0.6
+                hold = 0.06 if self.jaka else 0.04
+                lead *= np.tanh((remaining + hold) / lead)
+            door_angle += lead
 
         # The joint axes define positive travel downward and outward.
         turn = rotation(self.turn_axis, lever_angle)
@@ -96,6 +105,10 @@ class ScriptedDoorPolicy:
             position -= 0.09 * (1 - t * t * (3 - 2 * t)) * self.grasp_rotation[:, 2]
         position = self.hinge + swing @ (position - self.hinge)
         orientation = swing @ turn @ self.grasp_rotation
+        if self.jaka and self.stage == "pull":
+            # Roll around the lever to unfold the wrist as the door approaches.
+            tilt = -0.25 if self.env.door_hand == "right" else 0.25
+            orientation = orientation @ Rotation.from_euler("y", tilt * door_angle).as_matrix()
 
         if self.hinge_side and self.stage == "pull":
             # As the door swings toward the pedestal, tilt the wrist about the
@@ -118,8 +131,8 @@ class ScriptedDoorPolicy:
 
 
 def run_episode(seed, randomize, horizon, gif=None, scene=None, *,
-                door_hand="left", wrist_gaze_init=False):
-    env = make_env(scene=scene, seed=seed, randomize_placement=randomize, horizon=horizon,
+                door_hand="left", wrist_gaze_init=False, robot="Panda", compliant_osc=False):
+    env = make_env(robot=robot, compliant_osc=compliant_osc, scene=scene, seed=seed, randomize_placement=randomize, horizon=horizon,
                    camera_obs=gif is not None, door_hand=door_hand, wrist_gaze_init=wrist_gaze_init)
     if gif is not None:
         from PIL import Image
@@ -163,6 +176,8 @@ def run_episode(seed, randomize, horizon, gif=None, scene=None, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene", choices=SCENES, help="Door configuration ID")
+    parser.add_argument("--robot", choices=("Panda", "JakaZu5"), default="Panda")
+    parser.add_argument("--compliant-osc", action="store_true")
     parser.add_argument("--door-hand", choices=("left", "right"), default="left")
     parser.add_argument("--wrist-gaze-init", action="store_true")
     parser.add_argument("--seed", type=int, default=0, help="First episode seed")
@@ -178,6 +193,7 @@ def main():
     for index in range(args.episodes):
         result = run_episode(args.seed + index, args.randomize, args.steps,
                              args.gif if index == 0 else None, args.scene,
+                             robot=args.robot, compliant_osc=args.compliant_osc,
                              door_hand=args.door_hand, wrist_gaze_init=args.wrist_gaze_init)
         results.append(result)
         print(json.dumps(result), flush=True)

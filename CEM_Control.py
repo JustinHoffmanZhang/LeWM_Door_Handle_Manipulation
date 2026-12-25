@@ -1,4 +1,4 @@
-"""Receding-horizon iCEM control for the simulated Panda lever door."""
+"""Receding-horizon iCEM control for the simulated Panda and JAKA lever door."""
 import argparse
 import contextlib
 import csv
@@ -16,7 +16,7 @@ from door_lewm import (CAMERA_MODES, HISTORY, build_robot_state, mirror_door_act
                        resize_depth, resize_fixed_crop, resize_wrist, supported_make_env_kwargs)
 from door_planner import make_door_planner
 from door_scenes import SCENES
-from door_v1 import DATA, HORIZON, JAKA_DATA, JAKA_ENV_OPTIONS, JAKA_V2_DATA, MULTI_DATA, SCENE_DATA, records
+from door_v1 import DATA, JAKA_DATA, JAKA_ENV_OPTIONS, JAKA_V2_DATA, MULTI_DATA, SCENE_DATA, records
 from door_v1_train import build_model, dataset_id
 from robot_hal import SafetyConfig, SimDoorAdapter
 
@@ -101,9 +101,7 @@ class DoorCost:
                 extra = ()
                 if rgbd:
                     depth = resize_depth(depth_m_wrist[frames]).to(self.device)
-                    previous = torch.cat((init_obs.get("prev_wrist", wrist[:1]), wrist[:-1]))
-                    extra = (depth[None], previous[None])
-                    init_obs["prev_wrist"] = wrist[-1:].clone()
+                    extra = (depth[None],)
                 z = self.model.encode_multimodal(crop[None], init_obs["crop0"], wrist[None],
                                                  state[None], init_obs["norm_state0"], *extra)
                 embeddings.append(z[0].float())
@@ -259,8 +257,7 @@ def advance_target_cursor(z_curr_task, targets, cursor, horizon, *, t_close=115,
     if state is None:
         state = {}
     proprio = sample["proprio"] if sample is not None else ()
-    width_index = 7 if len(proprio) == 9 else 21
-    grip_width = float(proprio[width_index]) if sample is not None else 0.08
+    grip_width = float(proprio[-2]) if len(proprio) >= 9 else 0.08
     if use_tactile:
         pad_force = sample["fingerpad_normal_force"] if sample is not None else np.zeros(2, dtype=np.float32)
         pad_total = float(np.sum(pad_force))
@@ -268,7 +265,7 @@ def advance_target_cursor(z_curr_task, targets, cursor, horizon, *, t_close=115,
         wait_for_grasp = not both_pads and pad_total < 3.0
         empty_grasp = grip_width < 0.014 and pad_total < 0.5
     else:
-        grip_speed = float(proprio[width_index + 1]) if len(proprio) > width_index + 1 else 0.0
+        grip_speed = float(proprio[-1]) if len(proprio) >= 9 else 0.0
         settled = abs(grip_speed) < 0.015
         wait_for_grasp = not (0.015 <= grip_width <= 0.055 and settled)
         empty_grasp = grip_width < 0.014 and settled
@@ -331,46 +328,65 @@ def _encode_reference(path, cost, previews=None):
         return targets, _estimate_t_close(f, len(targets))
 
 
-def _bank_candidates(root):
-    manifest = root / "manifest.csv"
-    if manifest.is_file():
-        with manifest.open(newline="") as stream:
-            for row in csv.DictReader(stream):
-                if (row["split"] == "train" and row["protocol"] == "expert"
-                        and row["success"].lower() in ("true", "1")
-                        and all(float(row.get(k, 0)) == 0 for k in ("dx_mm", "dy_mm", "height_mm"))
-                        and float(row.get("yaw_deg", 0)) in (0, 10)):
-                    yield root / row["path"]
-    else:
-        yield from sorted((root / "episodes").glob("ep_*.h5"))
+def _roots(data_root):
+    if isinstance(data_root, (str, Path)):
+        return [Path(data_root)]
+    return [Path(root) for root in data_root]
 
 
-def _reference_groups(root):
+def _training_references(data_root, robot=None, *, require_expert=False):
+    """Choose the embodiment before restricting the bank to neutral placements."""
+    matches, experts, successes = [], [], []
+    for root in _roots(data_root):
+        manifest = root / "manifest.csv"
+        if manifest.is_file():
+            with manifest.open(newline="") as stream:
+                paths = [root / row["path"] for row in csv.DictReader(stream)
+                         if row["split"] == "train" and row["success"].lower() in ("true", "1")]
+        else:
+            paths = sorted((root / "episodes").glob("ep_*.h5"))
+        for path in paths:
+            if not path.is_file():
+                continue
+            with h5py.File(path, "r") as f:
+                attrs = f.attrs
+                if (attrs.get("split") != "train" or not attrs.get("success", False)
+                        or not attrs.get("quality_passed", True)
+                        or (require_expert and attrs.get("protocol") != "expert")):
+                    continue
+                entry = (path, attrs.get("scene"), attrs.get("placement_xy_mm_yaw_deg_height_mm"))
+                successes.append(entry)
+                if attrs.get("protocol", "expert") == "expert":
+                    experts.append(entry)
+                    if robot is None or attrs.get("robot", "Panda") == robot:
+                        matches.append(entry)
+    return matches or experts or successes
+
+
+def _reference_groups(root, robot=None):
+    """Pick the most centered expert per scene and yaw, keeping the first on ties."""
     groups = {0: {}, 10: {}}
     scenes = {f"door{i:02d}" for i in range(1, 7)}
-    for path in _bank_candidates(root):
-        if not path.is_file():
+    distances = {}
+    for path, scene, placement in _training_references(root, robot, require_expert=True):
+        if scene not in scenes or np.shape(placement) != (4,):
             continue
-        with h5py.File(path, "r") as f:
-            a = f.attrs
-            scene = a.get("scene")
-            if (scene not in scenes or a.get("split") != "train" or a.get("protocol") != "expert"
-                    or not a.get("success", False)):
-                continue
-            for yaw, group in groups.items():
-                if np.array_equal(a.get("placement_xy_mm_yaw_deg_height_mm"), [0, 0, yaw, 0]):
-                    group.setdefault(scene, path)
-        if all(len(group) == len(scenes) for group in groups.values()):
-            break
+        dx, dy, yaw, dh = placement
+        if yaw not in groups:
+            continue
+        distance = abs(dx) + abs(dy) + abs(dh)
+        if distance < distances.get((yaw, scene), float("inf")):
+            distances[yaw, scene] = distance
+            groups[yaw][scene] = path
     return groups
 
 
-def build_reference_bank(data_root, cost, *, previews=None, default=None):
+def build_reference_bank(data_root, cost, *, previews=None, default=None, robot=None):
     """Use at most one successful training expert per scene and yaw."""
-    root = Path(data_root)
-    groups = _reference_groups(root)
+    groups = _reference_groups(data_root, robot)
     if sum(map(len, groups.values())) < 2:
-        path = default or _default_reference(root / "episodes/ep_000000.h5")
+        default = default or _roots(data_root)[0] / "episodes/ep_000000.h5"
+        path = _default_reference(default, robot, data_root)
         return [_encode_reference(path, cost, previews)]
 
     bank = []
@@ -403,39 +419,21 @@ def _reference_distances(z0_task, bank):
     return (starts - z0_task).square().sum(-1)
 
 
-def _default_reference(default):
-    if default.is_file():
-        with h5py.File(default, "r") as episode:
-            if episode.attrs.get("split") == "train" and episode.attrs.get("success", False):
-                return default
+def _default_reference(default, robot=None, data_roots=None):
+    roots = data_roots or default.parent.parent
+    candidates = _training_references(roots, robot)
+    if not candidates:
+        raise ValueError(f"没有找到成功的训练回合：{roots}")
 
-    root = default.parent.parent
-    if (root / "manifest.csv").is_file():
-        neutral = _reference_groups(root)[0]
-        if neutral:
-            return next(iter(neutral.values()))
-    first_success = best_expert = None
-    best_distance = float("inf")
-    for path in sorted(default.parent.glob("ep_*.h5")):
-        if path == default:
-            continue
-        with h5py.File(path, "r") as episode:
-            attrs = episode.attrs
-            if attrs.get("split") != "train" or not attrs.get("success", False):
-                continue
-            if first_success is None:
-                first_success = path
-            placement = attrs.get("placement_xy_mm_yaw_deg_height_mm")
-            if attrs.get("protocol") == "expert" and placement is not None:
-                distance = np.abs(placement).sum()
-                if distance < best_distance:
-                    best_expert, best_distance = path, distance
-    if first_success is None:
-        raise ValueError(f"没有找到成功的训练回合：{default.parent}")
-    return best_expert or first_success
+    def rank(entry):
+        path, _, placement = entry
+        distance = np.abs(placement).sum() if placement is not None else float("inf")
+        return path != default, distance
+
+    return min(candidates, key=rank)[0]
 
 
-def control_paths(reference, checkpoint):
+def control_paths(reference, checkpoint, *, defer_reference=False):
     data_roots = (JAKA_DATA, DATA, MULTI_DATA, SCENE_DATA, JAKA_V2_DATA)
     reference_path = Path("episodes/ep_000000.h5")
     data_root = next((root for path in (reference, checkpoint) if path is not None
@@ -451,7 +449,7 @@ def control_paths(reference, checkpoint):
         rows = records(data_root)
         if not rows:
             raise ValueError(f"没有找到训练回合 {data_root / 'episodes'}，请指定 --checkpoint 和 --reference。")
-        signature = dataset_id(rows)
+        signature = dataset_id([dict(row, root=data_root) for row in rows])
         checkpoints = data_root / "full"
         v3_checkpoint = checkpoints / f"{signature}-v3-s1000" / "best.pt"
         if data_root in (JAKA_DATA, JAKA_V2_DATA):
@@ -464,19 +462,24 @@ def control_paths(reference, checkpoint):
             candidates = (v3_checkpoint, legacy_checkpoint)
             checkpoint = next((path for path in candidates if path.is_file()), v3_checkpoint)
     if reference is None:
-        reference = _default_reference(data_root / reference_path)
+        reference = data_root / reference_path
+        if not defer_reference:
+            reference = _default_reference(reference)
     return reference, checkpoint
 
 
 def _env_options(args, reference, checkpoint, cfg, camera_mode):
     jaka = any(path.resolve().is_relative_to(JAKA_DATA) for path in (reference, checkpoint))
     env_options = dict(JAKA_ENV_OPTIONS) if jaka else dict(door_hand="left", wrist_gaze_init=False)
-    keys = ("door_hand", "wrist_gaze_init", "right_base_layout", "compliant_osc", "camera_depths")
+    env_options["robot"] = "Panda"
+    keys = ("robot", "door_hand", "wrist_gaze_init", "right_base_layout", "compliant_osc", "camera_depths")
     if reference.exists() and not all(key in cfg for key in keys):
         with h5py.File(reference, "r") as episode:
             env_options.update({key: episode.attrs[key] for key in keys if key in episode.attrs})
     env_options.update({key: cfg[key] for key in keys if key in cfg})
-    for key in ("door_hand", "wrist_gaze_init"):
+    if "robot" not in cfg and cfg.get("robots"):
+        env_options["robot"] = cfg["robots"][0]
+    for key in ("robot", "door_hand", "wrist_gaze_init"):
         if (override := getattr(args, key, None)) is not None:
             env_options[key] = override
     if camera_mode == "wrist_rgbd":
@@ -495,7 +498,7 @@ def run(args, viewer=None):
     device = torch.device(device_name)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA 不可用，可使用 --device cpu。")
-    reference, checkpoint = control_paths(args.reference, args.checkpoint)
+    reference, checkpoint = control_paths(args.reference, args.checkpoint, defer_reference=True)
     if not checkpoint.is_file():
         raise ValueError(f"没有找到 {checkpoint}，请等待首轮完成或指定 --checkpoint。")
     saved = torch.load(checkpoint, weights_only=True, map_location="cpu")
@@ -512,19 +515,34 @@ def run(args, viewer=None):
     if camera_mode == "wrist_only" and not v3:
         raise ValueError("The wrist_only camera mode requires a v3 DoorJEPA checkpoint.")
     wrist_only = camera_mode != "dual"
+    reference_root = getattr(args, "reference_root", None)
+    roots = ([reference_root] if reference_root else cfg.get("data_roots")) or [reference.parent.parent]
+    if args.reference is None:
+        reference = Path(roots[0]) / "episodes/ep_000000.h5"
+    else:
+        roots = [reference.parent.parent]
     env_options = _env_options(args, reference, checkpoint, cfg, camera_mode)
+    if args.reference is None:
+        reference = _default_reference(reference, env_options["robot"], roots)
+        env_options = _env_options(args, reference, checkpoint, cfg, camera_mode)
     if wrist_only and not viewer:
         env_options["wrist_only"] = True
+    compliant_osc = env_options.get("compliant_osc", False)
+    steps = args.steps if args.steps is not None else (380 if compliant_osc else 300)
     forward_snap = getattr(args, "forward_snap", None)
     if forward_snap is None:
-        forward_snap = wrist_only
+        forward_snap = camera_mode == "wrist_only" and not compliant_osc
     anchor_weight = getattr(args, "anchor_weight", None)
     if anchor_weight is None:
         anchor_weight = 0.0 if wrist_only else 0.5
     mode = getattr(args, "reference_mode", "auto")
     if mode == "auto":
         mode = "bank" if wrist_only and args.reference is None else "single"
-    deadband = getattr(args, "admittance_deadband", 18.)
+    deadband = getattr(args, "admittance_deadband", None)
+    if deadband is None:
+        deadband = 18.0
+        if compliant_osc:
+            deadband = 28.0 if env_options["robot"] == "JakaZu5" else 22.0
     model = build_model(cfg)
     model.load_state_dict(saved.pop("model"))
     model = model.to(device).eval()
@@ -552,11 +570,11 @@ def run(args, viewer=None):
 
     previews = [] if viewer else None
     if mode == "bank":
-        bank = build_reference_bank(reference.parent.parent, cost, previews=previews, default=reference)
+        bank = build_reference_bank(roots, cost, previews=previews, default=reference, robot=env_options["robot"])
     else:
         bank = [_encode_reference(reference, cost, previews)]
     print(f"规划器 {args.planner} | 权重 {checkpoint} | epoch {saved['epoch']} | 参考 {mode} ({len(bank)})", flush=True)
-    safety_cfg = SafetyConfig(
+    safety_options = dict(
         max_force_n=getattr(args, "max_force_n", 45.0),
         max_torque_nm=getattr(args, "max_torque_nm", 12.0),
         max_action_delta=getattr(args, "max_action_delta", 0.80),
@@ -565,7 +583,6 @@ def run(args, viewer=None):
         enable_admittance=getattr(args, "admittance", True),
         admittance_gain_per_n=getattr(args, "admittance_gain", 0.025),
         admittance_deadband_n=deadband,
-        tool_mass_kg=getattr(args, "tool_mass_kg", 0.52),
     )
     results = []
     cancelled = False
@@ -574,8 +591,12 @@ def run(args, viewer=None):
                                    samples=args.samples, elites=args.elites,
                                    iterations=args.iterations, device=device)
         raw_env = make_env(scene=args.scene, camera_obs=True, training_sensors=True,
-                           randomize_placement=True, horizon=args.steps, seed=seed,
+                           randomize_placement=True, horizon=steps, seed=seed,
                            **supported_make_env_kwargs(make_env, **env_options))
+        mass = getattr(args, "tool_mass_kg", None)
+        if mass is None:
+            mass = SimDoorAdapter.default_tool_mass_kg(raw_env)
+        safety_cfg = SafetyConfig(tool_mass_kg=mass, **safety_options)
         with SimDoorAdapter(env=raw_env, safety=safety_cfg,
                             abort_on_trip=getattr(args, "safety_abort", False),
                             camera_lag_steps=getattr(args, "sim_camera_lag", 0)) as adapter:
@@ -584,6 +605,15 @@ def run(args, viewer=None):
                 from door_task.environment import camera_observation
                 adapter._training_observation = camera_observation
             raw_sample = adapter.reset()
+            # The adapter already applies gravity compensation and optional tare.
+            peaks = np.zeros(2)
+
+            def record_wrench(sample):
+                if "wrist_wrench" in sample:
+                    wrench = np.asarray(sample["wrist_wrench"]).reshape(2, 3)
+                    np.maximum(peaks, np.linalg.norm(wrench, axis=1), out=peaks)
+
+            record_wrench(raw_sample)
             init_ctx = None
             cursor = 0
             tracker_state = {}
@@ -592,13 +622,13 @@ def run(args, viewer=None):
             def draw(step_count, reference_index, success, terminal):
                 viewer.update(raw_sample, preview[reference_index], scene=args.scene,
                               episode=len(results)+1, episodes=args.episodes, seed=seed,
-                              step=step_count, steps=args.steps, epoch=saved["epoch"], angle=angle,
+                              step=step_count, steps=steps, epoch=saved["epoch"], angle=angle,
                               threshold=float(np.rad2deg(raw_env.success_angle)), success=success, terminal=terminal)
 
             past = torch.zeros(HISTORY - 1, 7, device=device)
             warm = None
             max_angle = 0.
-            for step in range(args.steps):
+            for step in range(steps):
                 plan_started = time.perf_counter()
                 # Full-state checkpoints were trained on raw sensor readings.
                 sample = raw_sample
@@ -663,6 +693,7 @@ def run(args, viewer=None):
                 elapsed_ms = (time.perf_counter() - plan_started - viewer_seconds) * 1000.0
                 adapter.guard.record_plan_time(elapsed_ms)
                 raw_sample, done, status = adapter.step(action_np)
+                record_wrench(raw_sample)
                 executed = status["executed_action"]
                 if mirror_policy:
                     executed = mirror_door_action(executed)
@@ -682,6 +713,8 @@ def run(args, viewer=None):
                 break
             safety = adapter.guard.summary()
             result = dict(seed=seed, steps=step+1, success=bool(status["success"]),
+                          robot=env_options["robot"], tool_mass_kg=safety_cfg.tool_mass_kg,
+                          max_force_n=float(peaks[0]), max_torque_nm=float(peaks[1]),
                           final_angle_deg=angle, max_angle_deg=max_angle,
                           mean_plan_ms=round(safety["mean_plan_ms"], 2),
                           p95_plan_ms=round(safety["p95_plan_ms"], 2),
@@ -696,6 +729,8 @@ def run(args, viewer=None):
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(dict(checkpoint=str(checkpoint), epoch=saved["epoch"],
                                               settings=dict(vars(args), reference=reference, reference_mode=mode,
+                                                            steps=steps, admittance_deadband=deadband,
+                                                            robot=env_options["robot"], tool_mass_kg=safety_cfg.tool_mass_kg,
                                                             anchor_weight=anchor_weight, forward_snap=forward_snap),
                                               results=results, cancelled=cancelled), default=str, indent=2)+"\n")
 
@@ -706,12 +741,14 @@ def run(args, viewer=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, help="默认使用参考数据集、种子1000的 best.pt")
+    parser.add_argument("--robot", choices=("Panda", "JakaZu5"))
+    parser.add_argument("--reference-root", type=Path)
     parser.add_argument("--reference", type=Path, help="默认优先使用成功的训练回合 ep_000000.h5")
     parser.add_argument("--scene", choices=SCENES, default="door01")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--compile", action="store_true", help="使用 torch.compile 加速世界模型推理")
     parser.add_argument("--episodes", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=HORIZON)
+    parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--seed", type=int, default=3000)
     parser.add_argument("--horizon", type=int, default=5)
     parser.add_argument("--planner", choices=("icem", "cem", "actor"), default="icem",
@@ -725,8 +762,8 @@ if __name__ == "__main__":
     parser.add_argument("--force-weight", type=float, default=0.1)
     parser.add_argument("--admittance", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--admittance-gain", type=float, default=0.025)
-    parser.add_argument("--admittance-deadband", type=float, default=18.0)
-    parser.add_argument("--tool-mass-kg", type=float, default=0.52)
+    parser.add_argument("--admittance-deadband", type=float)
+    parser.add_argument("--tool-mass-kg", type=float)
     parser.add_argument("--wrist-only", action="store_true")
     parser.add_argument("--mirror-policy", action="store_true")
     parser.add_argument("--door-hand", choices=("left", "right"))
@@ -749,10 +786,13 @@ if __name__ == "__main__":
     parser.add_argument("--gui", action="store_true", help="打开实时控制窗口；空格暂停或继续，Esc 退出")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    if min(args.steps, args.episodes, args.horizon, args.iterations) < 1 or args.seed < 0:
+    if ((args.steps is not None and args.steps < 1)
+            or min(args.episodes, args.horizon, args.iterations) < 1 or args.seed < 0):
         parser.error("步数、回合、规划时域和迭代数必须为正，种子非负。")
     if not 2 <= args.elites <= args.samples:
         parser.error("需要 2 <= elites <= samples。")
+    if args.tool_mass_kg is not None and (not np.isfinite(args.tool_mass_kg) or args.tool_mass_kg < 0):
+        parser.error("--tool-mass-kg must be finite and nonnegative.")
     if args.sim_camera_lag < 0:
         parser.error("--sim-camera-lag 必须非负。")
     for name in ("max_force_n", "max_torque_nm", "max_action_delta", "deadline_ms"):

@@ -13,7 +13,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, Lock, Thread
 
 import numpy as np
@@ -66,6 +66,18 @@ def _bounded_int(value, name, low, high):
 
 @dataclass
 class JakaConfig:
+    """Six-axis JAKA Zu 5 with a DH-Robotics PGI-140-80 (80 mm stroke).
+
+    The nominal 1.16 kg mass and 0.15 m flange-to-TCP Z offset describe
+    the gripper. Use the measured payload downstream of the F/T sensor.
+    The controller must already report the active grip TCP, so the offset
+    is metadata and is never added to SDK poses a second time.
+
+    wrist_camera_extrinsics describes the RealSense L515/D455 optical
+    frame in the TCP frame as (x, y, z) in metres followed by an XYZW
+    quaternion. None indicates that hand-eye calibration is unavailable.
+    """
+
     robot_ip: str = "10.5.5.100"
     home_joints_rad: tuple[float, ...] = (0.0, 0.52, 1.35, 0.0, -0.30, 0.0)
     joint_move_speed: float = 0.6
@@ -79,6 +91,9 @@ class JakaConfig:
     max_skew_s: float = 0.08
     power_on_connect: bool = True
     enable_on_connect: bool = True
+    tool_mass_kg: float = 1.16
+    tcp_offset_z_m: float = 0.15
+    wrist_camera_extrinsics: tuple[float, ...] | None = None
 
     def __post_init__(self):
         if not isinstance(self.robot_ip, str) or not self.robot_ip.strip():
@@ -86,6 +101,13 @@ class JakaConfig:
         self.home_joints_rad = tuple(_finite_vector(self.home_joints_rad, 6, "home_joints_rad"))
         self.base_offset_xyz = tuple(_finite_vector(self.base_offset_xyz, 3, "base_offset_xyz"))
         self.base_yaw_rad = _finite_scalar(self.base_yaw_rad, "base_yaw_rad")
+        self.tool_mass_kg = _finite_scalar(self.tool_mass_kg, "tool_mass_kg", minimum=0, inclusive=True)
+        self.tcp_offset_z_m = _finite_scalar(self.tcp_offset_z_m, "tcp_offset_z_m")
+        if self.wrist_camera_extrinsics is not None:
+            pose = _finite_vector(self.wrist_camera_extrinsics, 7, "wrist_camera_extrinsics")
+            if not np.isclose(np.linalg.norm(pose[3:]), 1.0, atol=1e-5):
+                raise ValueError("wrist_camera_extrinsics requires a unit XYZW quaternion")
+            self.wrist_camera_extrinsics = tuple(pose)
         for name in ("joint_move_speed", "control_hz", "max_width_m", "servo_step_s"):
             setattr(self, name, _finite_scalar(getattr(self, name), name, minimum=0))
         self.max_skew_s = _finite_scalar(self.max_skew_s, "max_skew_s", minimum=0, inclusive=True)
@@ -664,7 +686,33 @@ class RealSenseWristStream:
 
 
 class JakaZu5DoorAdapter(RealRobotAdapter):
-    """Run guarded world-frame pose increments on the JAKA Zu 5 controller."""
+    """Run guarded world-frame pose increments on the JAKA Zu 5 controller.
+
+    Hardware publishes the final nine elements of the simulation's 21-D
+    state. The direct constructor retains raw wrench readings unless the
+    caller sets SafetyConfig.tool_mass_kg or enables taring.
+    """
+
+    @classmethod
+    def from_sim_calibration(cls, *, base_offset_xyz, base_yaw_rad,
+                             config: JakaConfig | None = None,
+                             safety: SafetyConfig | None = None, **kwargs):
+        """Connect using the six-axis model's base origin (m) and yaw (rad).
+
+        Supply the calibrated base pose in door-world coordinates and a
+        hardware-verified home in config. The active TCP must coincide with
+        the simulated grip site. For a raw TCP-aligned wrench (+mg at rest),
+        inherit the tool mass unless safety supplies a nonzero override.
+        Set config.tool_mass_kg=0 for precompensated readings. Pass
+        SafetyConfig(enable_admittance=True) to enable directional yielding.
+        """
+        cfg = replace(JakaConfig() if config is None else config,
+                      base_offset_xyz=base_offset_xyz, base_yaw_rad=base_yaw_rad)
+        if safety is None:
+            safety = SafetyConfig(tool_mass_kg=cfg.tool_mass_kg)
+        elif safety.tool_mass_kg == 0:
+            safety = replace(safety, tool_mass_kg=cfg.tool_mass_kg)
+        return cls(config=cfg, safety=safety, **kwargs)
 
     def __init__(self, config: JakaConfig | None = None, gripper: GripperDriver | None = None,
                  camera: RealSenseWristStream | None = None, rc_client=None, *,

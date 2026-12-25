@@ -72,6 +72,28 @@ class ScriptedDoorTests(unittest.TestCase):
                         break
                 self.assertTrue(info["success"], info["task_state"])
 
+    def test_jaka_grasps_turns_and_holds(self):
+        for hand, yaw in (("right", 20), ("left", 0)):
+            with self.subTest(hand=hand):
+                env = make_env(robot="JakaZu5", scene="door09", door_hand=hand,
+                               wrist_gaze_init=True, compliant_osc=True, horizon=400)
+                self.addCleanup(env.close)
+                env.placement_initializer.rotation = np.deg2rad(-90 + yaw)
+                obs = env.reset()
+                policy = ScriptedDoorPolicy(env, obs)
+                held = 0
+                for _ in range(env.horizon):
+                    obs, _, _, info = env.step(policy.action(obs))
+                    if info["success"]:
+                        held += 1
+                        angle = info["task_state"]["door_angle"]
+                        self.assertLess(angle, np.deg2rad(65))
+                        self.assertGreaterEqual(angle, env.success_angle)
+                        if held == 30:
+                            break
+                self.assertEqual(held, 30)
+                self.assertEqual(env.force_limiter.trips, 0)
+
     def test_right_handle_geometry(self):
         env = make_env(door_hand="right", randomize_placement=True)
         self.addCleanup(env.close)

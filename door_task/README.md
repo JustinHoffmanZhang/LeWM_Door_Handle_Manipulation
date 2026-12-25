@@ -5,7 +5,7 @@
 
 ## 场景与任务
 
-场景由 Panda 七自由度机械臂、双指夹爪、桌面、固定门框、门板、圆座执手及滑动弹簧斜舌组成。
+默认场景由 Panda 七自由度机械臂、双指夹爪、桌面、固定门框、门板、圆座执手及滑动弹簧斜舌组成。
 下压执手带动方轴，单向传动将斜舌缩回门边，随后可拉门；水平或上抬时，斜舌平面被门框扣板挡住。松手后把手与斜舌分别由弹簧复位。关门时，斜舌的斜面受扣板挤压而退让，越过扣板后再次弹出。三个关节都由物理作用驱动。
 
 | 参数 | 当前设置 |
@@ -22,6 +22,20 @@
 
 成功标记在本回合内保持为真，`reset()` 后清零；`done` 表示达到回合时长，不会因成功而提前结束。
 这是基于 robosuite 门机构的简化台架模型，尚未按真实门锁标定，来源和差异见 [NOTICE.md](NOTICE.md)。
+
+## JAKA Zu 5 与 PGI-140-80
+
+`make_env(robot="JakaZu5", door_hand="right", right_base_layout="hinge_side", wrist_gaze_init=True, compliant_osc=True)` 选用六轴机械臂、平行夹爪和腕部相机。右开门基座位于铰链侧，支架底部世界坐标为 (0.335, 0.290, 0) m，偏航角为 0。六轴默认起姿即腕部取景姿态。两种机械臂共用世界坐标系的七维 OSC 位姿增量与夹爪动作接口。
+
+机械臂的关节变换、位置和力矩范围、惯性参数及网格来自 `assets/jaka_zu5/jaka_zu5.urdf` 和同目录下的 STL 文件。减速器折算惯量和关节阻尼采用仿真值。夹爪外壳质量为 1 kg，两个滑指各按 0.08 kg 建模，沿相反方向各移动 40 mm。法兰到夹持点的距离为 160 mm。夹指、接触参数、相机支架及 D455 外参为仿真假设，未做实机标定。
+
+`inner_force_limit=True` 或 `compliant_osc=True` 时，每 2 ms 采样一次腕力和力矩。利用工具子树的质量和实时质心补偿重力，预测上升载荷，并在积分前用 MuJoCo 前向动力学估计和修正超限方向上的控制力矩。若四次修正后预测值仍达到 45 N 或 12 N·m，控制器会逐步将指令向补偿力矩靠拢，优先采用首个满足目标的指令。若均未达标，则选择力和力矩相对各自限值的最大比例最低的候选指令。仿真继续积分，仅在积分后实测值达到任一限值时计入 `trips`。可通过 `env.force_limiter` 的 `peak_force`、`peak_torque`、`interventions` 和 `trips` 查看本回合统计。该机制只适用于仿真。
+
+从项目根目录运行 20 回合验证并生成重置和抓握预览图。去掉 `--preview` 可仅运行物理验证。
+
+```bash
+MUJOCO_GL=egl OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=. .venv/bin/python -m door_task.verify_jaka --preview
+```
 
 ## 启动
 
@@ -100,7 +114,7 @@ finally:
 
 ## 训练传感器
 
-`make_env(training_sensors=True)` 启用低维传感器，支持无图形环境。加上 `camera_obs=True` 可同时获取固定相机和 Panda 腕部相机的 RGB 与配准深度。默认的 `camera_obs=True` 单独使用时仍只渲染固定 RGB。以上观测在重置时刻以及每个控制步结束时采样，频率为 20 Hz。
+`make_env(training_sensors=True)` 启用低维传感器，支持无图形环境。加上 `camera_obs=True` 可同时获取固定相机和腕部相机的 RGB 与配准深度。默认的 `camera_obs=True` 单独使用时仍只渲染固定 RGB。以上观测在重置时刻以及每个控制步结束时采样，频率为 20 Hz。
 
 在内层项目目录用 `MUJOCO_GL=egl PYTHONPATH= .venv/bin/python` 启动 Python：
 
@@ -125,8 +139,8 @@ finally:
 | 训练样本字段 | 形状与含义 |
 | --- | --- |
 | `pixels`、`pixels_wrist` | 两个视角各自的 256×256×3 RGB，uint8，左上角为原点 |
-| `depth_m`、`depth_m_wrist` | 各自 RGB 对齐的 256×256×1 光轴深度，float32，米；理想渲染深度 |
-| `proprio` | 23 维 float32，依次为 7 关节角（rad）、7 关节速度（rad/s）、世界系夹持点位置（m，3）、夹持点姿态（xyzw，4）、夹爪总宽度（m）及开合速度（m/s，正值为张开） |
+| `depth_m`、`depth_m_wrist` | 与 RGB 对齐的光轴深度，float32，米。单腕模式及 JAKA 腕部深度为 256×256，其余为 256×256×1 |
+| `proprio` | Panda 为 23 维，JAKA 为 21 维。依次为各关节角（rad）、各关节速度（rad/s）、世界系夹持点位置（m，3）、夹持点姿态（xyzw，4）、夹爪总宽度（m）及开合速度（m/s，正值为张开） |
 | `wrist_wrench` | 6 维，夹爪 `ft_frame` 局部坐标系的原始力 Fx/Fy/Fz（N）与力矩 Tx/Ty/Tz（N·m）；包括负载、重力和运动响应 |
 | `fingerpad_normal_force` | 2 维，左、右指垫各自感知区域内的总法向接触力（N），可感知任意物体或对侧指垫 |
 | `wrist_imu` | 6 维，同一腕部局部系的加速度计读数（含重力效应，m/s²）和角速度（rad/s） |

@@ -1,0 +1,71 @@
+<mujoco model="JAKA Zu 5">
+  <!-- Link frames, inertials, meshes and limits from jaka_zu5.urdf. Joint damping and reflected inertia are simulation parameters. -->
+  <compiler angle="radian" />
+  <asset>
+    <mesh name="link0" file="meshes/link0.STL" />
+    <mesh name="Link1" file="meshes/Link1.STL" />
+    <mesh name="Link2" file="meshes/Link2.STL" />
+    <mesh name="Link3" file="meshes/Link3.STL" />
+    <mesh name="Link4" file="meshes/Link4.STL" />
+    <mesh name="Link5" file="meshes/Link5.STL" />
+    <mesh name="Link6" file="meshes/Link6.STL" />
+  </asset>
+  <worldbody>
+    <body name="base" pos="0 0 0">
+      <body name="link0" pos="0 0 0" euler="0 0 0">
+        <site name="right_center" size=".001" rgba="0 0 0 0" />
+        <inertial pos="0.00282 -0.00019 0.01954" mass="0.89" fullinertia="0.0010642 0.0016178 0.0024529 -1.1E-07 -5.86E-06 -4.1E-07" />
+        <geom type="mesh" mesh="link0" name="link0_visual" group="1" contype="0" conaffinity="0" rgba="0.85882 0.81569 0.72157 1" />
+        <geom type="mesh" mesh="link0" name="link0_collision" group="0" />
+        <body name="Link1" pos="0 0 0.12015" euler="0 0 0">
+          <inertial pos="0 0.00332 -0.00151" mass="4.09" fullinertia="0.011958 0.011631 0.0082385 -4E-08 1.7E-07 -3.87E-06" />
+          <joint name="joint_1" type="hinge" axis="0 0 1" limited="true" range="-6.28 6.28" damping="0.1" frictionloss="0.01" armature="5.0" />
+          <geom type="mesh" mesh="Link1" name="Link1_visual" group="1" contype="0" conaffinity="0" rgba="0.97255 0.96863 1 1" />
+          <geom type="mesh" mesh="Link1" name="Link1_collision" group="0" />
+          <body name="Link2" pos="0 0 0" euler="1.5708 0 0">
+            <inertial pos="0.215 0 -0.14315" mass="9.7" fullinertia="0.021956 0.33776 0.33193 2.9E-07 -5E-08 0" />
+            <joint name="joint_2" type="hinge" axis="0 0 1" limited="true" range="-1.48 4.62" damping="0.1" frictionloss="0.01" armature="2.5" />
+            <geom type="mesh" mesh="Link2" name="Link2_visual" group="1" contype="0" conaffinity="0" rgba="0.97255 0.96863 1 1" />
+            <geom type="mesh" mesh="Link2" name="Link2_collision" group="0" />
+            <body name="Link3" pos="0.43 0 0" euler="0 0 0">
+              <inertial pos="0.19073 -1E-05 -0.01064" mass="2.9" fullinertia="0.0035282 0.066673 0.06578 5.5E-07 0.0035997 0" />
+              <joint name="joint_3" type="hinge" axis="0 0 1" limited="true" range="-3.05 3.05" damping="0.1" frictionloss="0.01" armature="1.66667" />
+              <geom type="mesh" mesh="Link3" name="Link3_visual" group="1" contype="0" conaffinity="0" rgba="0.97255 0.96863 1 1" />
+              <geom type="mesh" mesh="Link3" name="Link3_collision" group="0" />
+              <body name="Link4" pos="0.3685 0 -0.114" euler="0 0 0">
+                <inertial pos="0 -0.00595 0.00268" mass="1.58" fullinertia="0.0026184 0.0014822 0.0025364 -3E-08 0 2.44E-05" />
+                <joint name="joint_4" type="hinge" axis="0 0 1" limited="true" range="-1.48 4.62" damping="0.1" frictionloss="0.01" armature="1.25" />
+                <geom type="mesh" mesh="Link4" name="Link4_visual" group="1" contype="0" conaffinity="0" rgba="0.97255 0.96863 1 1" />
+                <geom type="mesh" mesh="Link4" name="Link4_collision" group="0" />
+                <body name="Link5" pos="0 -0.1135 0" euler="1.5708 0 0">
+                  <inertial pos="0 -0.00289 -0.00234" mass="1.6" fullinertia="0.0032862 0.0014785 0.0032121 3E-08 0 -1.149E-05" />
+                  <joint name="joint_5" type="hinge" axis="0 0 1" limited="true" range="-6.28 6.28" damping="0.1" frictionloss="0.01" armature="1.0" />
+                  <geom type="mesh" mesh="Link5" name="Link5_visual" group="1" contype="0" conaffinity="0" rgba="0.97255 0.96863 1 1" />
+                  <geom type="mesh" mesh="Link5" name="Link5_collision" group="0" />
+                  <body name="Link6" pos="0 0.107 0" euler="-1.5708 0 0">
+                    <inertial pos="3E-05 -1E-05 -0.02125" mass="0.24" fullinertia="0.00012272 0.00012361 0.00019362 1.2E-07 1.1E-07 -1.4E-07" />
+                    <joint name="joint_6" type="hinge" axis="0 0 1" limited="true" range="-6.28 6.28" damping="0.1" frictionloss="0.01" armature="0.83333" />
+                    <geom type="mesh" mesh="Link6" name="Link6_visual" group="1" contype="0" conaffinity="0" rgba="0.25098 0.25098 0.25098 1" />
+                    <geom type="mesh" mesh="Link6" name="Link6_collision" group="0" />
+                    <body name="right_hand" pos="0 0 0" quat="1 0 0 0" />
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude body1="link0" body2="Link1"/>
+  </contact>
+  <actuator>
+    <motor joint="joint_1" name="motor1" ctrllimited="true" ctrlrange="-2000 2000" />
+    <motor joint="joint_2" name="motor2" ctrllimited="true" ctrlrange="-5000 5000" />
+    <motor joint="joint_3" name="motor3" ctrllimited="true" ctrlrange="-5000 5000" />
+    <motor joint="joint_4" name="motor4" ctrllimited="true" ctrlrange="-2000 2000" />
+    <motor joint="joint_5" name="motor5" ctrllimited="true" ctrlrange="-3000 3000" />
+    <motor joint="joint_6" name="motor6" ctrllimited="true" ctrlrange="-1000 1000" />
+  </actuator>
+</mujoco>

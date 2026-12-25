@@ -89,10 +89,12 @@ def mirror_door_observation(sample: dict) -> dict:
     if (proprio := sample.get("proprio")) is not None:
         if proprio.ndim and proprio.shape[-1] == 9:
             columns = (0, 4, 5)
+        elif proprio.ndim and proprio.shape[-1] == 21:
+            columns = (-9, -5, -4)
         elif proprio.ndim and proprio.shape[-1] >= 23:
             columns = (0, 2, 4, 6, 7, 9, 11, 13, 14, 18, 19)
         else:
-            raise ValueError("Proprio must have 9 or at least 23 features on the last axis.")
+            raise ValueError("Proprio must have 9, 21 or at least 23 features on the last axis.")
         mirrored["proprio"] = _negate_columns(proprio, columns)
     if (pad_force := sample.get("fingerpad_normal_force")) is not None:
         _require_features(pad_force, 2, "Fingerpad normal force")
@@ -145,15 +147,15 @@ def build_robot_state(proprio, pad_force=None, wrist_wrench=None, modality="full
     if modality not in MODALITIES:
         raise ValueError(f"Unknown robot state modality {modality!r}.")
     proprio = torch.as_tensor(proprio, dtype=torch.float32)
-    compact = modality == "eef_only" and proprio.shape[-1] == 9
-    if not compact and proprio.shape[-1] < 23:
-        expected = "9 or at least 23" if modality == "eef_only" else "at least 23"
-        raise ValueError(f"{modality} expects {expected} proprio features, got {proprio.shape[-1]}.")
-    quat_start = 3 if compact else 17
-    pos_start = quat_start - 3 if modality == "eef_only" else 0
-    parts = [proprio[..., pos_start:quat_start],
-             quat_xyzw_to_rot6d(proprio[..., quat_start:quat_start + 4]),
-             proprio[..., quat_start + 4:quat_start + 6]]
+    size = proprio.shape[-1]
+    if modality == "eef_only":
+        if size not in (9, 21) and size < 23:
+            raise ValueError(f"eef_only expects 9, 21 or at least 23 proprio features, got {size}.")
+        return torch.cat((proprio[..., -9:-6], quat_xyzw_to_rot6d(proprio[..., -6:-2]),
+                          proprio[..., -2:]), dim=-1)
+    if size < 23:
+        raise ValueError(f"{modality} expects at least 23 proprio features, got {size}.")
+    parts = [proprio[..., :17], quat_xyzw_to_rot6d(proprio[..., 17:21]), proprio[..., 21:23]]
     if modality == "full":
         if pad_force is None:
             raise ValueError("full robot state requires fingerpad_normal_force.")
@@ -230,7 +232,20 @@ def _camera_perturbation(rgb, translation, degrees, scale_delta):
     blur = torch.rand(batch, 1, 1, 1, device=rgb.device) < 0.3
     blurred = F.avg_pool2d(flat, kernel_size=3, stride=1, padding=1, count_include_pad=False)
     noise_sigma = rgb.new_empty(batch, 1, 1, 1).uniform_(0, 0.025)
-    return (torch.where(blur, blurred, flat) + torch.randn_like(flat) * noise_sigma).reshape_as(rgb)
+    noisy = torch.where(blur, blurred, flat) + torch.randn_like(flat) * noise_sigma
+    return noisy.reshape_as(rgb), grid
+
+
+def _augment_depth(depth_seq, grid):
+    # Reuse the RGB clip's grid, with time stacked into channels as above.
+    depth = F.grid_sample(depth_seq.flatten(1, 2), grid, mode="bilinear", padding_mode="border",
+                          align_corners=False).reshape_as(depth_seq)
+    scale = depth.new_empty(len(depth), 1, 1, 1, 1).uniform_(0.985, 1.015)
+    bias = torch.empty_like(scale).uniform_(-0.005, 0.005)
+    sigma = torch.empty_like(scale).uniform_(0, 0.006)
+    depth = depth * scale + bias + torch.randn_like(depth) * sigma
+    dropout = (torch.rand_like(scale) < 0.3) & (torch.rand_like(depth) < 0.01)
+    return depth.masked_fill_(dropout, 0).clamp_(0, 1)
 
 
 def _camera_cutout(rgb):
@@ -247,33 +262,41 @@ def _camera_cutout(rgb):
     return rgb.masked_fill(cutout[:, None, None], 0)
 
 
-def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False, wrist_only=False):
+def augment_rgb_triplet(crop_seq, crop0, wrist_seq, sim2real=False, wrist_only=False, depth_seq=None):
     batch = crop_seq.shape[0]
-    gain = crop_seq.new_empty(batch, 1, 3, 1, 1).uniform_(0.78, 1.22)
+    gain = crop_seq.new_empty(batch, 1, 3, 1, 1).uniform_(0.68, 1.32)
     brightness = crop_seq.new_empty(batch, 1, 1, 1, 1).uniform_(-0.08, 0.08)
     contrast = torch.empty_like(brightness).uniform_(0.8, 1.25)
+    permutation = torch.rand_like(gain).argsort(dim=2)
+    mix = torch.empty_like(brightness).uniform_(0.15, 0.45)
+    mix *= torch.rand_like(mix) < 0.35
     gray_weight = torch.empty_like(brightness).uniform_(0.4, 1.0)
     gray_weight *= torch.rand_like(brightness) < 0.35
     luminance = crop_seq.new_tensor((0.299, 0.587, 0.114))[:, None, None]
 
     def transform(rgb):
         rgb = (rgb * gain - 0.5) * contrast + 0.5 + brightness
+        rgb = rgb.lerp(rgb.gather(2, permutation.expand_as(rgb)), mix)
         gray = (rgb * luminance).sum(dim=-3, keepdim=True)
         return rgb.lerp(gray, gray_weight)
 
     crop_seq, crop0 = transform(crop_seq), transform(crop0[:, None])
     if sim2real and wrist_only:
-        clip = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.008, 0.8, 0.01)
+        clip, grid = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.008, 0.8, 0.01)
+        if depth_seq is not None:
+            depth_seq = _augment_depth(depth_seq, grid)
         crop0_out = normalize_rgb(clip[:, 0].clamp_(0, 1))
         seq_out = normalize_rgb(_camera_cutout(clip[:, 1:]).clamp_(0, 1))
-        return seq_out, crop0_out, seq_out
-
-    wrist_seq = transform(wrist_seq)
-    if sim2real:
-        fixed = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.04, 2.5, 0.03)
-        crop0, crop_seq = fixed[:, :1], _camera_cutout(fixed[:, 1:])
-        wrist_seq = _camera_cutout(_camera_perturbation(wrist_seq, 0.008, 0.8, 0.01))
-    return tuple(normalize_rgb(rgb.clamp_(0, 1)) for rgb in (crop_seq, crop0[:, 0], wrist_seq))
+        rgb = (seq_out, crop0_out, seq_out)
+    else:
+        wrist_seq = transform(wrist_seq)
+        if sim2real:
+            fixed, _ = _camera_perturbation(torch.cat((crop0, crop_seq), dim=1), 0.04, 2.5, 0.03)
+            crop0, crop_seq = fixed[:, :1], _camera_cutout(fixed[:, 1:])
+            wrist_seq, _ = _camera_perturbation(wrist_seq, 0.008, 0.8, 0.01)
+            wrist_seq = _camera_cutout(wrist_seq)
+        rgb = tuple(normalize_rgb(frame.clamp_(0, 1)) for frame in (crop_seq, crop0[:, 0], wrist_seq))
+    return rgb if depth_seq is None else (*rgb, depth_seq)
 
 
 def _first_close(actions, expert_mask):
@@ -407,23 +430,16 @@ class DoorJEPA(nn.Module):
     def forward(self, crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0, depth_seq=None, prev_wrist=None):
         inputs = (crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0)
         if self.rgbd:
-            return self.encode_multimodal(*inputs, depth_seq, prev_wrist)
+            return self.encode_multimodal(*inputs, depth_seq)
         return self.encode_multimodal(*inputs)
 
     def encode_multimodal(self, crop_seq, crop0, wrist_seq, norm_state_seq, norm_state0,
                           depth_seq=None, prev_wrist=None):
         batch, frames = crop_seq.shape[:2]
-        if self.rgbd:
-            if depth_seq is None:
-                raise ValueError("wrist_rgbd requires depth_m_wrist")
-            if self.training:
-                crop0 = crop0 * (torch.rand(batch, 1, 1, 1, device=crop0.device) >= 0.5)
-            if prev_wrist is None:
-                prev_wrist = torch.cat((wrist_seq[:, :1], wrist_seq[:, :-1]), dim=1)
-            fixed = torch.cat((wrist_seq, prev_wrist, wrist_seq - prev_wrist), dim=2)
-        else:
-            initial_crop = crop0[:, None].expand_as(crop_seq)
-            fixed = torch.cat((crop_seq, initial_crop, crop_seq - initial_crop), dim=2)
+        if self.rgbd and depth_seq is None:
+            raise ValueError("wrist_rgbd requires depth_m_wrist")
+        initial_crop = crop0[:, None].expand_as(crop_seq)
+        fixed = torch.cat((crop_seq, initial_crop, crop_seq - initial_crop), dim=2)
         f_scene = self.scene_tower(crop0)[:, None].expand(-1, frames, -1)
         f_fixed = self.fixed_tower(fixed.flatten(0, 1)).reshape(batch, frames, -1)
         f_wrist = self.wrist_tower(wrist_seq.flatten(0, 1)).reshape(batch, frames, -1)
@@ -467,7 +483,11 @@ def _perturb_action(rng, expert, lever_axis):
     return np.clip(action + rng.normal(0, noise, 7), -1, 1)
 
 
-def _collect_exploration(job):
+def _exploration_modality(robot, state_modality):
+    return "eef_only" if robot != "Panda" else state_modality
+
+
+def _collect_exploration(job, robot: str = "Panda", state_modality: str = "full"):
     import os
 
     os.environ.setdefault("MUJOCO_GL", "egl")
@@ -483,9 +503,11 @@ def _collect_exploration(job):
     if door_hand not in ("left", "right"):
         raise ValueError(f"Unknown door hand {door_hand!r}.")
     rng = np.random.default_rng(seed)
-    horizon = 260
     height = rng.uniform(-40, 40) / 1000 if multi else None
-    options = job[8] if len(job) > 8 else dict(camera_depths=not wrist_only)
+    options = dict(job[8]) if len(job) > 8 else dict(camera_depths=not wrist_only)
+    horizon = 320 if options.get("compliant_osc") else 260
+    robot = options.setdefault("robot", robot)
+    state_modality = _exploration_modality(robot, options.pop("state_modality", state_modality))
     env = make_env(scene=scene, seed=seed, horizon=horizon, handle_height_offset=height,
                    camera_obs=True, training_sensors=True, randomize_placement=True,
                    **supported_make_env_kwargs(make_env, door_hand=door_hand, wrist_gaze_init=wrist_gaze_init,
@@ -577,7 +599,8 @@ def _collect_exploration(job):
         env.close()
 
     steps = len(frames) - 1
-    state = build_robot_state(*(np.stack([frame[key] for frame in frames]) for key in sensor_keys))
+    state = build_robot_state(*(np.stack([frame[key] for frame in frames]) for key in sensor_keys),
+                              modality=state_modality)
     data = dict(state=state.numpy(), action=actions[:steps], expert_mask=expert_mask[:steps])
     if options["camera_depths"]:
         depth = np.stack([frame["depth_m_wrist"] for frame in frames]).astype(np.float32, copy=False)
@@ -588,7 +611,9 @@ def _collect_exploration(job):
             .movedim(1, -1).mul_(255).round_().to(torch.uint8)
             for start in range(0, len(frames), 32)
         ]).contiguous().numpy()
-    attrs = dict(split=split, scene=scene or "", success=bool(info["success"]), steps=steps)
+    from door_v1 import peak_wrench
+    attrs = dict(split=split, scene=scene or "", success=bool(info["success"]), steps=steps,
+                 robot=robot, state_modality=state_modality, **peak_wrench(frames, robot))
     if multi:
         attrs["placement_xy_mm_yaw_deg_height_mm"] = (dx, dy, yaw, height * 1000)
     return index, attrs, data
@@ -599,13 +624,31 @@ def _explore_worker_init():
 
 
 def _cache_is_complete(path, count, door_hand="left", wrist_gaze_init=False, wrist_only=False,
-                       right_base_layout="legacy", compliant_osc=False, camera_depths=False, multi=None):
+                       right_base_layout="legacy", compliant_osc=False, camera_depths=False, multi=None,
+                       robot: str = "Panda", state_modality: str = "full"):
     import h5py
+
+    state_modality = _exploration_modality(robot, state_modality)
+
+    def valid_episode(ep, legacy):
+        if (ep.attrs.get("robot", "Panda" if legacy else None) != robot
+                or ep.attrs.get("state_modality", "full" if legacy else None) != state_modality):
+            return False
+        if not legacy and ep["state"].shape[-1] != MODALITIES[state_modality]:
+            return False
+        if camera_depths:
+            depth = ep["depth_m_wrist"]
+            if depth.shape != (int(ep.attrs["steps"]) + 1, 256, 256) or depth.dtype != np.float32:
+                return False
+        return not wrist_only or "wrist_pixels" in ep
 
     try:
         with h5py.File(path, "r") as cache:
+            legacy = "robot" not in cache.attrs and "state_modality" not in cache.attrs
             return (cache.attrs.get("version") == EXPLORE_VERSION
                     and bool(cache.attrs.get("complete"))
+                    and cache.attrs.get("robot", "Panda" if legacy else None) == robot
+                    and cache.attrs.get("state_modality", "full" if legacy else None) == state_modality
                     and cache.attrs.get("door_hand", "left") == door_hand
                     and bool(cache.attrs.get("wrist_gaze_init", False)) == bool(wrist_gaze_init)
                     and cache.attrs.get("right_base_layout", "legacy") == right_base_layout
@@ -613,16 +656,16 @@ def _cache_is_complete(path, count, door_hand="left", wrist_gaze_init=False, wri
                     and cache.attrs.get("camera_depths", False) == camera_depths
                     and (multi is None or cache.attrs.get("multi", False) == multi)
                     and len(cache["episodes"]) >= count
-                    and (not camera_depths or all("depth_m_wrist" in ep for ep in cache["episodes"].values()))
-                    and (all("wrist_pixels" in ep for ep in cache["episodes"].values())
-                         if wrist_only else not cache.attrs.get("wrist_only", False)))
+                    and (wrist_only or not cache.attrs.get("wrist_only", False))
+                    and all(valid_episode(ep, legacy) for ep in cache["episodes"].values()))
     except (OSError, KeyError):
         return False
 
 
 def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episodes=24,
                              workers=min(8, os.cpu_count() or 4), door_hand="left", wrist_gaze_init=False,
-                             wrist_only=False, right_base_layout="legacy", compliant_osc=False, camera_depths=False):
+                             wrist_only=False, right_base_layout="legacy", compliant_osc=False, camera_depths=False,
+                             robot: str = "Panda", state_modality: str = "full"):
     """Collect train and validation perturbation trajectories into an atomic local cache."""
     import fcntl
     import multiprocessing
@@ -636,11 +679,14 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
     root = Path(data_root)
     path = root / "explore_v1.h5"
     multi = root.name in ("door_handles_v2", "door_jaka_v1", "door_jaka_v2")
-    first = next((root / "episodes").glob("ep_*.h5"), None)
-    if first and not multi:
-        with h5py.File(first, "r") as episode:
-            multi = "placement_xy_mm_yaw_deg_height_mm" in episode.attrs
-    options = dict(right_base_layout=right_base_layout, compliant_osc=compliant_osc, camera_depths=camera_depths)
+    if not multi:
+        for path_ep in (root / "episodes").glob("ep_*.h5"):
+            with h5py.File(path_ep, "r") as episode:
+                if "placement_xy_mm_yaw_deg_height_mm" in episode.attrs:
+                    multi = True
+                    break
+    options = dict(right_base_layout=right_base_layout, compliant_osc=compliant_osc, camera_depths=camera_depths,
+                   robot=robot, state_modality=_exploration_modality(robot, state_modality))
     count = train_episodes + val_episodes
     if _cache_is_complete(path, count, door_hand, wrist_gaze_init, wrist_only, multi=multi, **options):
         return path
@@ -672,7 +718,8 @@ def ensure_exploration_cache(data_root, seed=2026, train_episodes=96, val_episod
                         ep.attrs.update(attrs)
                         for key, value in data.items():
                             chunks = (1, *value.shape[1:]) if value.ndim >= 3 else True
-                            ep.create_dataset(key, data=value, chunks=chunks, compression="lzf")
+                            compression = None if key == "depth_m_wrist" else "lzf"
+                            ep.create_dataset(key, data=value, chunks=chunks, compression=compression)
                         if completed % 8 == 0 or completed == count:
                             print(f"探索轨迹 {completed}/{count}", flush=True)
 

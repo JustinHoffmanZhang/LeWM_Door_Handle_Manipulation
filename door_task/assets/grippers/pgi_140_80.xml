@@ -1,0 +1,63 @@
+<mujoco model="DH-Robotics PGI-140-80">
+  <compiler angle="radian"/>
+  <asset>
+    <material name="black" rgba=".075 .083 .094 1" specular=".12" shininess=".15"/>
+    <material name="graphite" rgba=".16 .17 .19 1" specular=".25"/>
+    <material name="rubber" rgba=".035 .038 .04 1" specular=".04"/>
+  </asset>
+  <worldbody>
+    <body name="right_gripper" pos="0 0 0" quat="1 0 0 0">
+      <site name="ft_frame" size=".002" rgba="0 0 0 0"/>
+      <!-- Lump the fixed bracket and camera into the rigid housing inertia. -->
+      <inertial pos="0 0 .053" mass="1.0" diaginertia=".0009336 .0013684 .0010693"/>
+      <geom name="adapter" type="cylinder" size=".033 .005" pos="0 0 .005" material="graphite" group="1" contype="0" conaffinity="0"/>
+      <geom name="bracket" type="box" size=".020 .056 .004" pos="0 .056 .005" material="graphite" group="1" contype="0" conaffinity="0"/>
+      <geom name="camera_case" type="box" size=".062 .0145 .013" pos="0 .11218 .01286" quat=".98641836 .16425233 0 0" rgba=".57 .59 .61 1" group="1" contype="0" conaffinity="0"/>
+      <geom name="camera_collision" type="box" size=".062 .0145 .013" pos="0 .11218 .01286" quat=".98641836 .16425233 0 0" group="0"/>
+      <geom name="camera_face" type="box" size=".060 .013 .001" pos="0 .10765 .02610" quat=".98641836 .16425233 0 0" material="rubber" group="1" contype="0" conaffinity="0"/>
+      <geom name="ir_left" type="cylinder" size=".006 .001" pos="-.047 .10732 .02705" quat=".98641836 .16425233 0 0" rgba=".14 .19 .25 1" group="1" contype="0" conaffinity="0"/>
+      <geom name="ir_right" type="cylinder" size=".006 .001" pos=".047 .10732 .02705" quat=".98641836 .16425233 0 0" rgba=".14 .19 .25 1" group="1" contype="0" conaffinity="0"/>
+      <camera name="eye_in_hand" mode="fixed" pos="0 .107 .028" quat="0 0 .98641836 .16425233" fovy="58"/>
+      <geom name="housing" type="box" pos="0 0 .053" size=".0475 .03085 .043" group="1" contype="0" conaffinity="0" material="black" rgba=".075 .083 .094 1"/>
+      <geom name="housing_collision" type="box" pos="0 0 .053" size=".0475 .03085 .043" group="0"/>
+      <geom name="guide" type="box" pos="0 0 .096" size=".046 .018 .002" material="graphite" group="1" contype="0" conaffinity="0"/>
+      <geom name="status" type="box" pos="-.031 .0309 .03" size=".006 .0004 .0015" rgba=".2 .8 .65 1" group="1" contype="0" conaffinity="0"/>
+      <body name="eef" pos="0 0 .160" quat="1 0 0 0">
+        <site name="grip_site" size=".004" rgba="1 0 0 0"/>
+        <site name="grip_site_cylinder" size=".001 .01" type="cylinder" rgba="0 0 0 0"/>
+        <site name="ee" size=".001" rgba="0 0 0 0"/>
+        <site name="ee_x" pos=".1 0 0" size=".001" rgba="0 0 0 0"/>
+        <site name="ee_y" pos="0 .1 0" size=".001" rgba="0 0 0 0"/>
+        <site name="ee_z" pos="0 0 .1" size=".001" rgba="0 0 0 0"/>
+      </body>
+      <body name="leftfinger" pos="0 0 .098">
+        <inertial pos=".009 0 .036" mass=".08" diaginertia=".00005 .000047 .000006"/>
+        <joint name="finger_joint1" type="slide" axis="1 0 0" limited="true" range="0 .04" damping="95" armature=".12"/>
+        <geom name="shoe1" type="box" pos=".009 0 .006" size=".009 .015 .006" material="graphite" group="1" contype="0" conaffinity="0"/>
+        <geom name="finger1" type="box" pos=".009 0 .044" size=".005 .011 .034" material="black" group="1" contype="0" conaffinity="0"/>
+        <geom name="finger1_collision" type="box" pos=".009 0 .044" size=".005 .011 .034" group="0"/>
+        <geom name="bolt1" type="cylinder" size=".003 .001" pos=".009 .011 .027" quat=".707107 .707107 0 0" material="graphite" group="1" contype="0" conaffinity="0"/>
+        <geom name="pad1" type="box" pos=".002 0 .062" size=".002 .011 .016" material="rubber" group="1" contype="0" conaffinity="0"/>
+        <geom name="finger1_pad_collision" type="box" pos=".002 0 .062" size=".002 .011 .016" quat="1 0 0 0" friction="2.5 .01 .0001" condim="4" solref=".006 1" group="0"/>
+      </body>
+      <body name="rightfinger" pos="0 0 .098">
+        <inertial pos="-.009 0 .036" mass=".08" diaginertia=".00005 .000047 .000006"/>
+        <joint name="finger_joint2" type="slide" axis="-1 0 0" limited="true" range="0 .04" damping="95" armature=".12"/>
+        <geom name="shoe2" type="box" pos="-.009 0 .006" size=".009 .015 .006" material="graphite" group="1" contype="0" conaffinity="0"/>
+        <geom name="finger2" type="box" pos="-.009 0 .044" size=".005 .011 .034" material="black" group="1" contype="0" conaffinity="0"/>
+        <geom name="finger2_collision" type="box" pos="-.009 0 .044" size=".005 .011 .034" group="0"/>
+        <geom name="bolt2" type="cylinder" size=".003 .001" pos="-.009 .011 .027" quat=".707107 .707107 0 0" material="graphite" group="1" contype="0" conaffinity="0"/>
+        <geom name="pad2" type="box" pos="-.002 0 .062" size=".002 .011 .016" material="rubber" group="1" contype="0" conaffinity="0"/>
+        <geom name="finger2_pad_collision" type="box" pos="-.002 0 .062" size=".002 .011 .016" quat="1 0 0 0" friction="2.5 .01 .0001" condim="4" solref=".006 1" group="0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="jaw1" joint="finger_joint1" kp="2700" ctrllimited="true" ctrlrange="0 .04" forcelimited="true" forcerange="-70 70"/>
+    <position name="jaw2" joint="finger_joint2" kp="2700" ctrllimited="true" ctrlrange="0 .04" forcelimited="true" forcerange="-70 70"/>
+  </actuator>
+  <sensor>
+    <force name="force_ee" site="ft_frame"/>
+    <torque name="torque_ee" site="ft_frame"/>
+  </sensor>
+</mujoco>

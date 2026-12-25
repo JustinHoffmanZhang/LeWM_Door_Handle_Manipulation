@@ -21,7 +21,7 @@ from jaka_adapter import (
     center_crop_resize_depth, center_crop_resize_rgb, jaka_tcp_to_world_pose, main, modbus_crc16,
     parse_modbus_read_response, world_pose_to_jaka_tcp,
 )
-from robot_hal import TimestampedSensorBuffer
+from robot_hal import SafetyConfig, TimestampedSensorBuffer
 
 
 class ManualClock:
@@ -67,6 +67,13 @@ class JakaPoseTests(unittest.TestCase):
         self.assertEqual(config.robot_ip, "10.5.5.100")
         self.assertEqual(config.home_joints_rad, (0., 0.52, 1.35, 0., -0.30, 0.))
         self.assertEqual((config.control_hz, config.servo_substeps, config.servo_step_s), (20., 6, 0.008))
+        self.assertEqual(config.max_width_m, JakaTioModbusGripper.PRESET_MAX_WIDTH_M["dh_pgi_140_80"])
+        self.assertEqual((config.max_width_m, config.tool_mass_kg, config.tcp_offset_z_m),
+                         (.08, 1.16, .15))
+        self.assertIsNone(config.wrist_camera_extrinsics)
+        pose = [.03, -.04, .06, 0., 0., 0., 1.]
+        calibrated = JakaConfig(wrist_camera_extrinsics=pose)
+        self.assertEqual(calibrated.wrist_camera_extrinsics, tuple(pose))
         for kwargs, label in (
             (dict(home_joints_rad=(1., 2.)), "home_joints_rad"),
             (dict(home_joints_rad=(0., 0., 0., 0., 0., np.nan)), "home_joints_rad"),
@@ -74,6 +81,11 @@ class JakaPoseTests(unittest.TestCase):
             (dict(joint_move_speed=0), "joint_move_speed"),
             (dict(control_hz=np.inf), "control_hz"),
             (dict(max_width_m=-1), "max_width_m"),
+            (dict(tool_mass_kg=-1), "tool_mass_kg"),
+            (dict(tcp_offset_z_m=np.nan), "tcp_offset_z_m"),
+            (dict(wrist_camera_extrinsics=(0,) * 6), "wrist_camera_extrinsics"),
+            (dict(wrist_camera_extrinsics=(0,) * 7), "wrist_camera_extrinsics"),
+            (dict(wrist_camera_extrinsics=(np.inf, *pose[1:])), "wrist_camera_extrinsics"),
             (dict(servo_substeps=0), "servo_substeps"),
             (dict(servo_substeps=1.5), "servo_substeps"),
             (dict(servo_substeps=True), "servo_substeps"),
@@ -178,6 +190,42 @@ class JakaAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "sensor error 17"):
             robot.step(np.zeros(7))
         self.rc.servo_move_enable.assert_called_with(False)
+
+    def test_sim_calibration_compensates_raw_wrench_and_yields_in_world_frame(self):
+        cfg = JakaConfig(interpolate_substeps=False, wrist_camera_extrinsics=(0, .04, 0, 0, 0, 0, 1))
+        safety = SafetyConfig(enable_admittance=True)
+        self.rc.get_tcp_position.return_value = (0, [100, 0, 100, 0, 0, 0])
+        raw = [26, 0, cfg.tool_mass_kg * 9.81, 0, 0, 0]
+        self.rc.get_torque_sensor_data = Mock(return_value=(0, (0, 1, raw)))
+        with JakaZu5DoorAdapter.from_sim_calibration(
+            base_offset_xyz=(.4, 0, .9), base_yaw_rad=np.pi / 2, config=cfg,
+            safety=safety, rc_client=self.rc, sensor_buffer=self.buffer,
+            sleep_fn=self.clock.sleep, clock_fn=self.clock,
+        ) as robot:
+            obs = robot.reset()
+            self.assertEqual(robot.config.wrist_camera_extrinsics, cfg.wrist_camera_extrinsics)
+            self.assertEqual(robot.guard.config.tool_mass_kg, 1.16)
+            self.assertEqual(safety.tool_mass_kg, 0.)
+            self.assertEqual(cfg.base_offset_xyz, (0., 0., 0.))
+            np.testing.assert_allclose(obs["proprio"][:3], [.4, .1, 1.])
+            np.testing.assert_allclose(obs["wrist_wrench"], [26, 0, 0, 0, 0, 0], atol=1e-6)
+            np.testing.assert_allclose(robot.guard.force_push_world, [0, 26, 0], atol=1e-6)
+            _, done, status = robot.step([.2, .5, 0, 0, 0, 0, 1])
+            self.assertFalse(done, status)
+            np.testing.assert_allclose(status["executed_action"], [.2, .3, 0, 0, 0, 0, 1], atol=1e-6)
+            np.testing.assert_allclose(self.rc.servo_p.call_args.args[0][:3], [115, -10, 100], atol=1e-5)
+
+    def test_missing_sensor_is_not_gravity_compensated_as_a_measurement(self):
+        with JakaZu5DoorAdapter.from_sim_calibration(
+            base_offset_xyz=(0, 0, 0), base_yaw_rad=0, rc_client=self.rc,
+            safety=SafetyConfig(tool_mass_kg=1.3, enable_admittance=True, tare_wrench=True),
+            sensor_buffer=self.buffer, sleep_fn=self.clock.sleep, clock_fn=self.clock,
+        ) as robot:
+            self.assertEqual(robot.guard.config.tool_mass_kg, 1.3)
+            obs = robot.reset()
+            np.testing.assert_array_equal(obs["wrist_wrench"], np.zeros(6))
+            np.testing.assert_array_equal(robot.guard.wrench_bias, np.zeros(6))
+            self.assertIsNone(robot.guard.force_push_world)
 
     def test_lazy_sdk_construction_and_disabled_power_enable(self):
         fake_sdk = SimpleNamespace(RC=Mock(return_value=self.rc))
