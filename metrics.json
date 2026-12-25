@@ -1,0 +1,165 @@
+{
+  "run_id": "508160e086fb53f0-v3-s1000-78c05a87",
+  "config": {
+    "version": 3,
+    "dataset": "508160e086fb53f0",
+    "exploration": [
+      "e050bab402b54177",
+      "9df79a0b9ccbca11"
+    ],
+    "history": 3,
+    "rollout": 5,
+    "image_size": 112,
+    "task_dim": 192,
+    "kin_dim": 64,
+    "total_dim": 256,
+    "action_dim": 7,
+    "camera": "obs/pixels_wrist+obs/depth_m_wrist+proprio",
+    "pixel_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "pixel_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "seed": 1000,
+    "episodes": {
+      "train": 738,
+      "val": 238,
+      "test": 200
+    },
+    "windows": {
+      "train": 187877,
+      "val": 60606,
+      "test": 51823
+    },
+    "modality": "eef_only",
+    "state_dim": 11,
+    "sim2real": true,
+    "robot": "JakaZu5",
+    "door_hand": "right",
+    "wrist_gaze_init": true,
+    "right_base_layout": "hinge_side",
+    "compliant_osc": true,
+    "camera_depths": true,
+    "paired_actor_weight": 0.75,
+    "same_actor_weight": 0.25,
+    "robots": [
+      "JakaZu5",
+      "Panda"
+    ],
+    "data_roots": [
+      "/home/zyj/projects/LeWM_Door_Handle/LeWM_Door_Handle_Manipulation/outputs/door_jaka_zu5_v2",
+      "/home/zyj/projects/LeWM_Door_Handle/LeWM_Door_Handle_Manipulation/outputs/door_panda_v2"
+    ],
+    "balance_robot": true,
+    "cross_embodiment_prob": 0.5,
+    "max_force_filter": 42.0,
+    "balance_yaw": true,
+    "xyz_jitter": 0.04,
+    "multi_lookahead_paired": true,
+    "camera_mode": "wrist_rgbd",
+    "mirror_augment": false,
+    "success_only": false,
+    "explore_ratio": 0.25,
+    "epoch_windows": 180000,
+    "lr": 0.00025,
+    "pretrained": null,
+    "real_data": null,
+    "real_ratio": null,
+    "validation_domain": "sim",
+    "action_mean": [
+      0.06314734369516373,
+      0.12853318452835083,
+      -0.1820743829011917,
+      0.02522767335176468,
+      0.020472411066293716,
+      -0.04381680488586426,
+      0.09597012400627136
+    ],
+    "action_std": [
+      0.25891420245170593,
+      0.4114047586917877,
+      0.22920799255371094,
+      0.09145058691501617,
+      0.11544353514909744,
+      0.12563826143741608,
+      0.9921784400939941
+    ],
+    "state_mean": [
+      -0.2498100847005844,
+      -0.2094072848558426,
+      1.0678132772445679,
+      0.08207505196332932,
+      -0.5645564198493958,
+      0.7575812935829163,
+      -0.8833120465278625,
+      0.09638425707817078,
+      0.2206348329782486,
+      0.05066543072462082,
+      -0.0011011171154677868
+    ],
+    "state_std": [
+      0.06273587793111801,
+      0.07665608823299408,
+      0.05315319076180458,
+      0.24364736676216125,
+      0.15451708436012268,
+      0.13179852068424225,
+      0.14030665159225464,
+      0.2648128867149353,
+      0.2682879567146301,
+      0.02605767548084259,
+      0.019539058208465576
+    ],
+    "scenes": {
+      "train": [
+        "door01",
+        "door02",
+        "door03",
+        "door04",
+        "door05",
+        "door06"
+      ],
+      "val": [
+        "door07",
+        "door08"
+      ],
+      "test": [
+        "door09",
+        "door10"
+      ]
+    }
+  },
+  "epoch": 1,
+  "best_epoch": 1,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.9342324229346382,
+      "windows": 180000,
+      "validation": {
+        "loss": 0.6530717342694601,
+        "prediction_mse": 0.014379825995365778,
+        "full_rollout_mse": 0.012810935056706269,
+        "actor_mse": 0.004367397950504563,
+        "idm_mse": 0.006140669642885526,
+        "sigreg_loss": 0.575837134472529,
+        "paired_actor_mse": 0.004336796746568368,
+        "align_loss": 0.09598243508419087,
+        "windows": 30000,
+        "control_metric": 0.04426269952567134
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 21.455589294433594,
+        "pytorch_peak_reserved_gib": 4.701171875
+      }
+    }
+  ],
+  "test": null
+}
