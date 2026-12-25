@@ -134,7 +134,7 @@
       ]
     }
   },
-  "epoch": 9,
+  "epoch": 10,
   "best_epoch": 2,
   "history": [
     {
@@ -341,6 +341,29 @@
       "batch": 64,
       "resources": {
         "process_peak_rss_gib": 22.14801788330078,
+        "pytorch_peak_reserved_gib": 4.814453125
+      }
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.3445799668100145,
+      "windows": 180000,
+      "validation": {
+        "loss": 0.6364769426663717,
+        "prediction_mse": 0.015789130688210327,
+        "full_rollout_mse": 0.012991916519900164,
+        "actor_mse": 0.0021785909674834287,
+        "idm_mse": 0.0031417815474172432,
+        "sigreg_loss": 0.3663899138132731,
+        "paired_actor_mse": 0.003680926844460648,
+        "align_loss": 0.48556260469982016,
+        "windows": 30000,
+        "control_metric": 0.14089498615599172
+      },
+      "device": "cuda",
+      "batch": 64,
+      "resources": {
+        "process_peak_rss_gib": 22.213687896728516,
         "pytorch_peak_reserved_gib": 4.814453125
       }
     }
